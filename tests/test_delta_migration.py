@@ -73,4 +73,24 @@ class Tests(unittest.TestCase):
         self.v2.save_state(city=CITY,run_id='v2',saved_at=T,state={'new':True},checkpoint_id='x')
         self.assertEqual(self.v2.load_latest_state(CITY),{'new':True})
         self.assertEqual(self.v1.load_latest_state(CITY),{'old':True})
+    def test_resume_does_not_rewrite_verified_rows(self):
+        from unittest.mock import patch
+        self.seed()
+        migrate(self.v1,self.v2)
+        g=self.fs.groups['weather_raw',2]
+        with patch.object(g,'insert',side_effect=AssertionError('unexpected rewrite')):
+            copied,_=migrate(self.v1,self.v2)
+        self.assertEqual(copied['weather_raw'],len(self.raw))
+    def test_conflicting_existing_v2_value_refused(self):
+        self.seed(); bad=self.raw.head(1).copy(); bad['temperature_c']=999.
+        self.v2.write('weather_raw',bad,normalized=True)
+        with self.assertRaisesRegex(s.StoreError,'readback mismatch'):
+            migrate(self.v1,self.v2)
+        self.assertEqual(self.v2.read('weather_raw').temperature_c.iloc[0],999.)
+    def test_small_batches(self):
+        tables=self.seed()
+        copied,_=migrate(self.v1,self.v2,batch_size=1)
+        self.assertEqual(copied['weather_raw'],len(self.raw))
+        for name,frame in tables.items():
+            s.check_readback(name,frame,self.v2.read(name))
 if __name__=='__main__':unittest.main()
