@@ -1,0 +1,29 @@
+name: AgentWeather Delta V2 recovery test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: agentweather-cloud-writer
+  cancel-in-progress: false
+jobs:
+  delta-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      HOPSWORKS_PROJECT: ${{ vars.HOPSWORKS_PROJECT || 'daim_agentweather' }}
+      HOPSWORKS_HOST: ${{ vars.HOPSWORKS_HOST || 'eu-west.cloud.hopsworks.ai' }}
+      HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install matching SDK and Delta binary
+        run: |
+          python -m pip install --timeout 30 --retries 2 --only-binary=hops-deltalake 'hopsworks[python]==5.2.5' hops-deltalake python-dotenv 'pandas<3' numpy
+          python -m pip check
+          python -c "import deltalake; import importlib.metadata as m; print('hops-deltalake:', m.version('hops-deltalake'))"
+      - name: Test two rows without migrating V1
+        timeout-minutes: 6
+        run: python -u -m scripts.test_delta_recovery
