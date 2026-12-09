@@ -1,0 +1,7 @@
+# Forecast materialization safeguard
+
+This patch is based on the Step 18 code. The reported interruption occurred inside the Hopsworks offline materialization wait for `agent_decision_log`, after prediction calculation had reached the first decision-log flush. It does not establish why the remote job or status request was slow.
+
+`run_forecast` and `run_agents` now supervise a separate worker with an 8-minute and 12-minute deadline respectively. The worker uses asynchronous insert submission with verified offline readback, polling at 10-second intervals for up to 120 seconds when read calls return normally. The process deadline covers stuck HTTP requests. Forecast decisions are batched after forecast insertion. A failed or interrupted run marks local status failed and does not claim unverified writes succeeded. On ordinary forecast exceptions unsent decisions/failure records are saved locally under `data/processed/pending_logs` for reconciliation; hard interruption can still prevent logging. The parent cannot cancel a server-side job. Inspect the project's Jobs execution history before repeating a failed write. Do not delete feature groups or retrain for a write timeout. Other scripts retain their existing synchronous insert behavior.
+
+Tested with simulated stores: 6 new tests, 11 forecast agent tests and 17 feature-store tests. Real Hopsworks materialization performance remains unverified. A remote failure or quota issue requires server-side diagnosis. No config, credentials, datasets, or trained models are included.

@@ -1,0 +1,17 @@
+# Educational project thresholds; not official local warnings.
+# Wind direction contextualizes wind alerts; no universal dangerous direction.
+rules:
+  - {id: aqi_sensitive, metric: aqi, op: ge, threshold: 101, severity: advisory, group: air_quality}
+  - {id: aqi_unhealthy, metric: aqi, op: ge, threshold: 151, severity: warning, group: air_quality}
+  - {id: aqi_very_unhealthy, metric: aqi, op: ge, threshold: 201, severity: high, group: air_quality}
+  - {id: aqi_hazardous, metric: aqi, op: ge, threshold: 301, severity: high, group: air_quality}
+  - {id: heat, metric: temperature_c, op: ge, threshold: 40, severity: warning, group: temperature_heat}
+  - {id: cold, metric: temperature_c, op: le, threshold: 5, severity: advisory, group: temperature_cold}
+  - {id: heavy_rain, metric: precipitation_mm, op: ge, threshold: 10, severity: warning, group: precipitation}
+  - {id: rain_likely, metric: rain_probability, op: ge, threshold: 0.8, severity: advisory, group: rain_probability}
+  - {id: humid_heat, metric: humidity_pct, op: ge, threshold: 85, min_temperature_c: 30, severity: advisory, group: humidity_high}
+  - {id: dry_air, metric: humidity_pct, op: le, threshold: 20, severity: advisory, group: humidity_low}
+  - {id: uv_high, metric: uv_index, op: ge, threshold: 6, severity: advisory, group: uv}
+  - {id: uv_very_high, metric: uv_index, op: ge, threshold: 8, severity: warning, group: uv}
+  - {id: uv_extreme, metric: uv_index, op: ge, threshold: 11, severity: high, group: uv}
+  - {id: strong_wind, metric: wind_speed_ms, op: ge, threshold: 13.9, severity: warning, group: wind}

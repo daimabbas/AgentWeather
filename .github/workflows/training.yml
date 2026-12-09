@@ -1,0 +1,64 @@
+name: AgentWeather daily or drift training
+on:
+  schedule:
+    - cron: '40 0 * * *'
+  workflow_dispatch:
+    inputs:
+      drift_request_id:
+        description: Drift request identifier (leave blank for manual training)
+        type: string
+        required: false
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: agentweather-cloud-writer
+  cancel-in-progress: false
+  queue: max
+jobs:
+  train:
+    if: github.event_name == 'workflow_dispatch' || vars.AGENTWEATHER_AUTOMATION_ENABLED == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      CITY: ${{ vars.CITY || 'Karachi' }}
+      LATITUDE: ${{ vars.LATITUDE || '24.8607' }}
+      LONGITUDE: ${{ vars.LONGITUDE || '67.0011' }}
+      CITY_TIMEZONE: ${{ vars.CITY_TIMEZONE || 'Asia/Karachi' }}
+      AQICN_STATION_ID: ${{ vars.AQICN_STATION_ID || 'A545332' }}
+      HOPSWORKS_PROJECT: ${{ vars.HOPSWORKS_PROJECT || 'daim_agentweather' }}
+      HOPSWORKS_HOST: ${{ vars.HOPSWORKS_HOST }}
+      HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
+      AGENTWEATHER_TRAINING_DAYS: '180'
+      KERAS_BACKEND: tensorflow
+      TF_CPP_MIN_LOG_LEVEL: '2'
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
+      - run: python -m pip install -r requirements-ci.txt
+      - run: python -m pip check
+      - name: Refresh historical data and features
+        run: python -m scripts.refresh_training_data
+      - name: Generate targets and baseline
+        run: python -m scripts.prepare_training
+      - name: Train all three candidates
+        run: python -m scripts.train
+      - name: Evaluate, explain and register
+        run: python -m scripts.evaluate_models
+      - name: Record drift-request training outcome
+        if: always() && inputs.drift_request_id != ''
+        env:
+          DRIFT_REQUEST_ID: ${{ inputs.drift_request_id }}
+          TRAINING_STATUS: ${{ job.status }}
+        run: |
+          case "$TRAINING_STATUS" in
+            success) outcome=succeeded ;;
+            cancelled) outcome=cancelled ;;
+            *) outcome=failed ;;
+          esac
+          python -m scripts.record_retraining_outcome --request-id "$DRIFT_REQUEST_ID" --status "$outcome" --run-id "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"

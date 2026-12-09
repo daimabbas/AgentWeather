@@ -1,0 +1,20 @@
+# Direct dependencies locked from local environment; Linux resolver checks transitives.
+requests==2.34.2
+python-dotenv==1.2.4
+pandas==2.3.3
+numpy==2.4.6
+scikit-learn==1.9.1
+statsmodels==0.15.0
+tensorflow==2.22.0
+keras==3.16.0
+hopsworks[python]==5.2.5
+langgraph==1.2.25
+groq==1.7.0
+matplotlib==3.11.2
+seaborn==0.13.2
+shap==0.51.0
+scipy==1.17.1
+joblib==1.6.0
+pyarrow==26.0.1
+pyyaml==6.0.4
+tzdata==2026.6
