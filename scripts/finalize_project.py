@@ -53,7 +53,7 @@ def cloud_summary():
     from agentweather.data.store import quiet_sdk
     from dashboard.data_access import select_forecast
     city,*_=location(); store,registry=connect_registry()
-    with quiet_sdk():groups={g.name for g in store.fs.get_feature_groups() if int(g.version)==1}
+    with quiet_sdk():groups={g.name for g in store.fs.get_feature_groups() if int(g.version)==store.version}
     out={'status':'read_completed','groups':sorted(groups.intersection(GROUPS)),'models':{},'counts':{},'unreadable':[]}
     for m in (*MODELS,'champions'):
         try:out['models'][m]=[int(v.version) for v in versions(registry,'agentweather_'+m)]

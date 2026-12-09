@@ -18,7 +18,7 @@ st.set_page_config(page_title='AgentWeather | Weather intelligence',page_icon='�
 # Environment variables from st.secrets are available in Community Cloud;
 # explicitly load only these keys before the shared config reads local .env.
 try:
-    for key in ('CITY','LATITUDE','LONGITUDE','CITY_TIMEZONE','HOPSWORKS_PROJECT','HOPSWORKS_HOST','HOPSWORKS_API_KEY'):
+    for key in ('CITY','LATITUDE','LONGITUDE','CITY_TIMEZONE','HOPSWORKS_PROJECT','HOPSWORKS_HOST','HOPSWORKS_API_KEY','AGENTWEATHER_STORAGE_VERSION'):
         if key in st.secrets and str(st.secrets[key]).strip():
             os.environ[key]=str(st.secrets[key])
 except FileNotFoundError:
@@ -28,7 +28,7 @@ from agentweather.config import location,ConfigError
 COLOR='#1768ac'
 
 @st.cache_data(ttl=300,max_entries=16,show_spinner=False)
-def snapshot(page,city):
+def snapshot(page,city,storage_version):
     return load_cloud(page,city)
 
 
@@ -147,7 +147,7 @@ with st.sidebar:
 
 st.title(f'{page} · {city}')
 with st.spinner('Reading Hopsworks…'):
-    data=snapshot(page,city)
+    data=snapshot(page,city,os.getenv("AGENTWEATHER_STORAGE_VERSION","1"))
 st.caption('Cloud snapshot fetched: '+caption_time(as_timestamp(data['fetched_at'])))
 if 'connection' in data['errors']:
     st.error('Hopsworks connection unavailable ('+data['errors']['connection']+'). Check private app configuration and cloud access. No synthetic data will be shown.')

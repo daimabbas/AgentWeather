@@ -28,6 +28,7 @@ jobs:
       AQICN_STATION_ID: ${{ vars.AQICN_STATION_ID || 'A545332' }}
       HOPSWORKS_PROJECT: ${{ vars.HOPSWORKS_PROJECT || 'daim_agentweather' }}
       HOPSWORKS_HOST: ${{ vars.HOPSWORKS_HOST }}
+      AGENTWEATHER_STORAGE_VERSION: ${{ vars.AGENTWEATHER_STORAGE_VERSION || '1' }}
       HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
       AGENTWEATHER_TRAINING_DAYS: '180'
       KERAS_BACKEND: tensorflow
@@ -41,6 +42,9 @@ jobs:
           cache: pip
           cache-dependency-path: requirements-ci.txt
       - run: python -m pip install -r requirements-ci.txt
+      - name: Install Delta support for V2
+        if: vars.AGENTWEATHER_STORAGE_VERSION == '2'
+        run: python -m pip install --timeout 30 --retries 2 --only-binary=hops-deltalake hops-deltalake
       - run: python -m pip check
       - name: Refresh historical data and features
         run: python -m scripts.refresh_training_data

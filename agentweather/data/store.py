@@ -418,12 +418,17 @@ def check_readback(name, expected, actual):
 
 
 class FeatureStore:
-    def __init__(self, fs, *, feature_factory=None):
+    def __init__(self, fs, *, feature_factory=None, version=None):
         self.fs = fs
         self.feature_factory = feature_factory
+        # No cutover until the operator explicitly selects V2 after migration.
+        selected = str(version if version is not None else os.getenv('AGENTWEATHER_STORAGE_VERSION', '1')).strip()
+        if selected not in ('1', '2'):
+            raise StoreError('AGENTWEATHER_STORAGE_VERSION must be 1 or 2.')
+        self.version = int(selected)
 
     @classmethod
-    def connect(cls):
+    def connect(cls, *, version=None):
         from agentweather.config import required, setting
         with quiet_sdk():
             import hopsworks
@@ -438,7 +443,7 @@ class FeatureStore:
                 os.environ.pop('HOPSWORKS_HOST',None)
             project = hopsworks.login(**options)
             fs = project.get_feature_store()
-        return cls(fs,feature_factory=Feature)
+        return cls(fs,feature_factory=Feature,version=version)
 
     def _definitions(self,name):
         factory = self.feature_factory
@@ -450,23 +455,39 @@ class FeatureStore:
     def group(self,name):
         s = SPECS[name]
         with quiet_sdk():
-            fg = self.fs.get_or_create_feature_group(name=name,version=VERSION,description=s.description,
+            fg = self.fs.get_or_create_feature_group(name=name,version=self.version,description=s.description,
                     primary_key=['record_id'],event_time=s.event_time,online_enabled=False,
-                    time_travel_format='HUDI',stream=True,statistics_config=False,features=self._definitions(name))
+                    time_travel_format='DELTA' if self.version==2 else 'HUDI',stream=self.version==1,statistics_config=False,features=self._definitions(name))
         # get_or_create never changes existing metadata. Refuse incompatible schemas.
         if getattr(fg,'id',None) is not None:
             existing = getattr(fg,'features',None)
             if existing is not None and set(f.name for f in existing)!=set(s.schema):
-                raise StoreError(f'{name}: existing version 1 schema differs; do not delete it automatically.')
+                raise StoreError(f'{name}: existing version {self.version} schema differs; do not delete it automatically.')
             if list(fg.primary_key)!=['record_id'] or fg.event_time!=s.event_time:
                 raise StoreError(f'{name}: existing keys differ; stop before writing.')
+        if self.version == 2:
+            if int(fg.version) != 2 or str(fg.time_travel_format).upper() != 'DELTA' or fg.stream:
+                raise StoreError(f'{name}: expected non-streaming DELTA V2; refusing write.')
         return fg
 
     def write(self,name,frame,*,normalized=False,verify=True):
         df = frame if normalized else normalize(name,frame)
         if df.empty:
             return {'uploaded_rows_verified':0,'cloud_rows':None,'status':'no_records'}
-        bounded = os.getenv('AGENTWEATHER_BOUNDED_WRITES') == '1'
+        if self.version == 2:
+            # Direct Delta commits (tested in the Linux recovery workflow).
+            # Do not pass Kafka options or start a Hudi materialization job.
+            print(f'[WRITE] {name} V2: {len(df):,} rows; Delta upsert...',flush=True)
+            try:
+                fg=self.group(name)
+                with quiet_sdk():
+                    fg.insert(df,overwrite=False,operation='upsert',wait=True)
+                result=self.verify(name,df)
+            except Exception as exc:
+                raise StoreError(f'{name} V2 write/readback: {safe_error(exc)}') from None
+            print(f'[PASS] {name} V2: {len(df):,} rows verified.',flush=True)
+            return result
+        bounded = os.getenv('AGENTWEATHER_BOUNDED_WRITES') == '1' 
         if bounded:
             print(f'[WRITE] {name}: {len(df):,} rows; submitting...',flush=True)
         # Stable primary keys make a bounded re-submit idempotent even if
@@ -511,7 +532,7 @@ class FeatureStore:
 
     def read(self,name):
         with quiet_sdk():
-            fg = self.fs.get_feature_group(name=name,version=VERSION)
+            fg = self.fs.get_feature_group(name=name,version=self.version)
             return fg.read(dataframe_type='pandas')
 
     def verify(self,name,expected):
@@ -524,7 +545,7 @@ class FeatureStore:
             with quiet_sdk():
                 fg.save(self._definitions(name))
         with quiet_sdk():
-            self.fs.get_feature_group(name=name,version=VERSION)
+            self.fs.get_feature_group(name=name,version=self.version)
 
     def write_raw_observations(self,weather,air,*,normalized=False):
         return {n:self.write(n,f,normalized=normalized) for n,f in [('weather_raw',weather),('air_quality_raw',air)] if not f.empty}
@@ -576,7 +597,7 @@ class FeatureStore:
         # Do not hide a cloud outage as an empty state. Only missing group is empty.
         with quiet_sdk():
             groups = self.fs.get_feature_groups()
-        if not any(g.name=='forecast_ledger' and g.version==VERSION for g in groups):
+        if not any(g.name=='forecast_ledger' and g.version==self.version for g in groups):
             return None
         frame = self.read('forecast_ledger')
         states = frame.loc[frame.city.eq(city)&frame.record_type.eq('state')].copy()

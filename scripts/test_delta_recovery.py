@@ -13,7 +13,7 @@ def main():
         print('Delta package:', metadata.version('hops-deltalake'), flush=True)
         stage = 'read existing V1'
         print('[1/4] Reading V1 (read-only)...', flush=True)
-        store = FeatureStore.connect()
+        store = FeatureStore.connect(version=1)
         name = 'weather_raw'
         old = store.read(name)
         if len(old) < 2:

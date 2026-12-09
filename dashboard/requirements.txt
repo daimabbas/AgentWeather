@@ -5,3 +5,5 @@ numpy>=1.26,<3
 python-dotenv
 hopsworks[python]==5.2.5
 tzdata
+
+hops-deltalake; sys_platform == "linux"

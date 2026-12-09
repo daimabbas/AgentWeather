@@ -69,7 +69,7 @@ def load_cloud(page, city):
         try:
             store, registry = connect_registry()
             with quiet_sdk():
-                groups = {g.name for g in store.fs.get_feature_groups() if int(g.version) == 1}
+                groups = {g.name for g in store.fs.get_feature_groups() if int(g.version) == store.version}
         except Exception as exc:
             out['errors']['connection'] = type(exc).__name__
             return out
