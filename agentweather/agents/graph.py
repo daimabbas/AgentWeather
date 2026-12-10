@@ -27,10 +27,13 @@ def build_graph(*, store, registry, city, lat, lon, timezone_name, rules, clock=
         def node(graph_state):
             state=dict(graph_state['payload'])
             try:
+                print(f'[AGENT] {name}: starting...',flush=True)
                 update=function(state)
                 state.update(update)
                 state['graph_status']=('degraded' if state.get('drift_status')=='failed' else 'complete') if name=='drift' else 'running'
+                print(f'[CHECKPOINT] {name}: saving verified state...',flush=True)
                 checkpoint(store,state,name,clock)
+                print(f'[AGENT] {name}: checkpoint verified.',flush=True)
                 return {'payload':state}
             except Exception:
                 # A failed run cannot mark earlier predictions as fresh.

@@ -40,11 +40,12 @@ def validate_context(frame, city, origin):
 def store_context(store,features,raw,city,origin):
     for group,rows in raw.items():store.write(group,rows)
     expected=normalize('weather_features',features)
-    store.write('weather_features',expected,normalized=True,verify=False)
-    actual=store.read('weather_features')
-    subset=actual.loc[actual.record_id.isin(expected.record_id)].copy()
-    check_readback('weather_features',expected,subset)
-    return validate_context(subset,city,origin)
+    # The store has already verified every submitted ID and field. Reuse the
+    # verified input rather than downloading the entire feature group again.
+    result=store.write('weather_features',expected,normalized=True,verify=True)
+    if result.get('uploaded_rows_verified') != len(expected):
+        raise StoreError('Recent context feature write was not fully verified.')
+    return validate_context(expected,city,origin)
 
 
 def persistence(context):

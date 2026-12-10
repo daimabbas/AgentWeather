@@ -51,4 +51,8 @@ if __name__=='__main__':
     if '--cloud-worker' in sys.argv:
         raise SystemExit(main())
     from scripts.cloud_watchdog import run_bounded
-    raise SystemExit(run_bounded('scripts.run_agents',seconds=720))
+    # V2 performs multiple verified synchronous Delta writes and four node
+    # checkpoints. Allow them to finish within the existing 55-minute CI job.
+    # Preserve the shorter V1 watchdog; do not resurrect stalled Hudi jobs.
+    seconds = 2400 if os.getenv('AGENTWEATHER_STORAGE_VERSION', '1') == '2' else 720
+    raise SystemExit(run_bounded('scripts.run_agents',seconds=seconds))

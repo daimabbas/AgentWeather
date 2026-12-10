@@ -568,7 +568,34 @@ class FeatureStore:
         Missing rows can be retried with their original IDs. Never overwrite
         conflicting values while recovering from a disconnected request.
         """
-        actual = self.read(name)
+        # Hourly runs need only the submitted primary keys, not the entire
+        # ever-growing feature group. Full-table verification remains the
+        # default for training/migration and the fallback on incomplete reads.
+        actual = None
+        filtered = False
+        if os.getenv('AGENTWEATHER_BOUNDED_WRITES') == '1' and 0 < len(expected) <= 500:
+            ids = expected.record_id.astype(str).tolist()
+            def fetch_ids():
+                with quiet_sdk():
+                    fg = self.fs.get_feature_group(name=name, version=self.version)
+                    query = fg.filter(fg.get_feature('record_id').isin(ids))
+                    return query.read(dataframe_type='pandas')
+            try:
+                candidate = delta_retry(name, 'filtered readback', fetch_ids)
+                # Never infer missing commits from a partial query result.
+                # A full read is required before retrying missing IDs.
+                if (not candidate.empty and 'record_id' in candidate.columns
+                        and expected.record_id.isin(candidate.record_id).all()):
+                    actual = candidate
+                    filtered = True
+            except Exception as exc:
+                if delta_transport_error(exc):
+                    raise
+                # Query API unavailable or unsupported: retain the original
+                # full read path. This fallback does not perform any writes.
+                print(f'[INFO] {name}: filtered verification unavailable; using full readback ({safe_error(exc)}).', flush=True)
+        if actual is None:
+            actual = self.read(name)
         if actual.empty:
             return None, expected
         if set(SPECS[name].schema) - set(actual.columns):
@@ -577,6 +604,9 @@ class FeatureStore:
         if present.any():
             result = check_readback(name, expected.loc[present], actual)
             if present.all():
+                if filtered:
+                    # A filtered query cannot report total group size.
+                    result['cloud_rows'] = None
                 return result, expected.iloc[:0]
         return None, expected.loc[~present].copy()
 
