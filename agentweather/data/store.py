@@ -124,6 +124,62 @@ def safe_error(exc):
     return ' | '.join(parts)
 
 
+# Bound transport recovery. The enclosing CLI watchdog remains in force.
+DELTA_RETRY_DELAYS = (3, 8)
+
+
+def delta_transport_error(exc):
+    """Recognize disconnects/timeouts, not schema/auth/TLS failures.
+
+    SDK/requests/urllib3 wrappers can nest the original exception in args.
+    Inspect exception types and status codes only; never disclose raw messages.
+    """
+    import http.client
+    from requests import exceptions as req
+    from urllib3 import exceptions as u3
+    pending = [exc]
+    seen = set()
+    retryable = False
+    while pending:
+        item = pending.pop()
+        if not isinstance(item, BaseException) or id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, (req.SSLError, req.ProxyError, u3.SSLError,
+                             u3.ProxyError)):
+            return False
+        status = getattr(getattr(item, 'response', None), 'status_code', None)
+        if isinstance(status, int) and status >= 400:
+            if status not in (408, 502, 503, 504):
+                return False
+            retryable = True
+        if isinstance(item, (req.ConnectionError, req.Timeout,
+                             u3.ProtocolError, u3.TimeoutError,
+                             http.client.RemoteDisconnected,
+                             ConnectionResetError, ConnectionAbortedError,
+                             BrokenPipeError, TimeoutError)):
+            retryable = True
+        pending.extend([item.__cause__, item.__context__])
+        pending.extend(a for a in getattr(item, 'args', ()) if isinstance(a, BaseException))
+        reason = getattr(item, 'reason', None)
+        if isinstance(reason, BaseException):
+            pending.append(reason)
+    return retryable
+
+
+def delta_retry(name, stage, action):
+    """Retry read/metadata requests only for recognized transport failures."""
+    for attempt in range(len(DELTA_RETRY_DELAYS)+1):
+        try:
+            return action()
+        except Exception as exc:
+            if not delta_transport_error(exc) or attempt == len(DELTA_RETRY_DELAYS):
+                raise
+            print(f'[RETRY] {name} V2 {stage}: {safe_error(exc)}; '
+                  f'attempt {attempt+2}/{len(DELTA_RETRY_DELAYS)+1}.', flush=True)
+            time.sleep(DELTA_RETRY_DELAYS[attempt])
+
+
 def cols(names, dtype='string'):
     return dict.fromkeys(names.split(), dtype)
 
@@ -478,15 +534,7 @@ class FeatureStore:
             # Direct Delta commits (tested in the Linux recovery workflow).
             # Do not pass Kafka options or start a Hudi materialization job.
             print(f'[WRITE] {name} V2: {len(df):,} rows; Delta upsert...',flush=True)
-            try:
-                fg=self.group(name)
-                with quiet_sdk():
-                    fg.insert(df,overwrite=False,operation='upsert',wait=True)
-                result=self.verify(name,df)
-            except Exception as exc:
-                raise StoreError(f'{name} V2 write/readback: {safe_error(exc)}') from None
-            print(f'[PASS] {name} V2: {len(df):,} rows verified.',flush=True)
-            return result
+            return self._write_delta(name, df)
         bounded = os.getenv('AGENTWEATHER_BOUNDED_WRITES') == '1' 
         if bounded:
             print(f'[WRITE] {name}: {len(df):,} rows; submitting...',flush=True)
@@ -514,6 +562,71 @@ class FeatureStore:
             return self.wait_for_readback(name,df)
         return self.verify(name,df) if verify else {'submitted_rows':len(df),'status':'insert_returned'}
 
+    def _delta_readback(self, name, expected):
+        """Verify existing rows before retrying an ambiguous direct commit.
+
+        Missing rows can be retried with their original IDs. Never overwrite
+        conflicting values while recovering from a disconnected request.
+        """
+        actual = self.read(name)
+        if actual.empty:
+            return None, expected
+        if set(SPECS[name].schema) - set(actual.columns):
+            raise StoreError(f'{name}: cloud schema is missing columns.')
+        present = expected.record_id.isin(actual.record_id)
+        if present.any():
+            result = check_readback(name, expected.loc[present], actual)
+            if present.all():
+                return result, expected.iloc[:0]
+        return None, expected.loc[~present].copy()
+
+    def _write_delta(self, name, expected):
+        """Direct Delta writes with bounded, verified disconnect recovery."""
+        remaining = expected
+        for attempt in range(len(DELTA_RETRY_DELAYS)+1):
+            try:
+                fg = delta_retry(name, 'metadata', lambda: self.group(name))
+            except Exception as exc:
+                raise StoreError(f'{name} V2 metadata: {safe_error(exc)}') from None
+            try:
+                with quiet_sdk():
+                    fg.insert(remaining, overwrite=False, operation='upsert', wait=True)
+            except Exception as exc:
+                if not delta_transport_error(exc):
+                    raise StoreError(f'{name} V2 insert: {safe_error(exc)}') from None
+                print(f'[WARN] {name} V2 insert disconnected: {safe_error(exc)}; '
+                      'checking whether the commit succeeded before retry.', flush=True)
+                try:
+                    result, remaining = self._delta_readback(name, expected)
+                except Exception as recovery_error:
+                    raise StoreError(f'{name} V2 ambiguous commit; readback failed: '
+                                     f'{safe_error(recovery_error)}; no blind resubmit.') from None
+                if result is not None:
+                    print(f'[PASS] {name} V2: {len(expected):,} rows verified after disconnect.', flush=True)
+                    return result
+                if attempt == len(DELTA_RETRY_DELAYS):
+                    raise StoreError(f'{name} V2 insert transport retries exhausted; '
+                                     f'{len(remaining):,} rows still unverified.') from None
+                print(f'[RETRY] {name} V2 insert: {len(remaining):,} missing rows; '
+                      f'attempt {attempt+2}/{len(DELTA_RETRY_DELAYS)+1}, original IDs retained.', flush=True)
+                time.sleep(DELTA_RETRY_DELAYS[attempt])
+                continue
+            # A successful insert must not be replayed just because the read
+            # connection failed. Retry reads independently; verify original IDs.
+            print(f'[VERIFY] {name} V2: checking {len(expected):,} submitted rows...', flush=True)
+            try:
+                for read_attempt in range(len(DELTA_RETRY_DELAYS)+1):
+                    result, missing_rows = self._delta_readback(name, expected)
+                    if result is not None:
+                        print(f'[PASS] {name} V2: {len(expected):,} rows verified.', flush=True)
+                        return result
+                    if read_attempt == len(DELTA_RETRY_DELAYS):
+                        raise StoreError(f'{len(missing_rows):,} IDs still missing; no automatic resubmit after successful insert.')
+                    print(f'[WAIT] {name} V2: {len(missing_rows):,} IDs not visible; rereading only.', flush=True)
+                    time.sleep(DELTA_RETRY_DELAYS[read_attempt])
+            except Exception as exc:
+                raise StoreError(f'{name} V2 readback: {safe_error(exc)}') from None
+
     def wait_for_readback(self,name,expected,*,timeout=120,interval=10):
         deadline=time.monotonic()+timeout
         while True:
@@ -531,9 +644,11 @@ class FeatureStore:
             time.sleep(min(interval,remaining))
 
     def read(self,name):
-        with quiet_sdk():
-            fg = self.fs.get_feature_group(name=name,version=self.version)
-            return fg.read(dataframe_type='pandas')
+        def fetch():
+            with quiet_sdk():
+                fg = self.fs.get_feature_group(name=name,version=self.version)
+                return fg.read(dataframe_type='pandas')
+        return delta_retry(name, 'read', fetch) if self.version == 2 else fetch()
 
     def verify(self,name,expected):
         return check_readback(name,expected,self.read(name))
