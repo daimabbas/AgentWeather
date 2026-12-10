@@ -4,6 +4,7 @@ Run from repository root: python -m streamlit run dashboard/app.py
 from pathlib import Path
 import os
 import sys
+from html import escape
 
 ROOT=Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:sys.path.insert(0,str(ROOT))
@@ -13,6 +14,7 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 from dashboard.data_access import METRICS,GROUPS,load_cloud,select_forecast,historical_frame,circular_mean,latest_eval,dt
+from dashboard.themes import THEMES, DEFAULT_THEME
 
 st.set_page_config(page_title='AgentWeather | Weather intelligence',page_icon='🌤️',layout='wide',initial_sidebar_state='expanded')
 # Environment variables from st.secrets are available in Community Cloud;
@@ -25,7 +27,85 @@ except FileNotFoundError:
     pass
 from agentweather.config import location,ConfigError
 
-COLOR='#1768ac'
+# Theme is per browser session; never mutate shared Plotly defaults.
+if st.session_state.get('aw_theme') not in THEMES:
+    st.session_state['aw_theme'] = DEFAULT_THEME
+THEME = THEMES[st.session_state['aw_theme']]
+COLOR = THEME.accent
+PALETTE = list(THEME.palette)
+st.markdown('<style>'+THEME.css()+Path(__file__).with_name('theme.css').read_text(encoding='utf-8')+'</style>',unsafe_allow_html=True)
+
+PAGE_DETAILS={
+    'Overview':('Weather intelligence','Your next 24 hours, in focus. Explore verified model predictions, AI-generated outlooks and forecast-linked advisories.'),
+    '24-hour forecasts':('Forecast explorer','Explore hourly predictions for all six weather and air-quality groups, with model versions and issue times.'),
+    'Agent activity':('Agent activity','Follow the four-agent workflow, forecast-linked alerts and recorded language-model calls.'),
+    'Historical EDA':('Historical analytics','Explore modeled historical weather, distributions, local hourly patterns and data quality.'),
+    'Model performance':('Model performance','Compare candidate models and the naive baseline using held-out evaluation and active champions.'),
+    'Explainability':('Model explainability','Explore the inputs and model-specific methods behind the registered candidate predictions.'),
+    'Drift monitoring':('Drift monitoring','Track data shift, mature forecast errors, threshold breaches and retraining decisions.'),
+    'Failures':('System reliability','Inspect recorded agent, ingestion and language-model failures without exposing private diagnostic data.'),
+}
+NAV_ICONS={'Overview':'◈','24-hour forecasts':'◷','Agent activity':'✧','Historical EDA':'▥','Model performance':'◉','Explainability':'◇','Drift monitoring':'≋','Failures':'⊘'}
+ICON_PATHS={
+    'temperature_c':'<path d="M9 14.8V5a3 3 0 0 1 6 0v9.8a5 5 0 1 1-6 0Z"/><path d="M12 8v9"/><circle cx="12" cy="18" r="1.5"/>',
+    'aqi':'<path d="M3 8h12a2.5 2.5 0 1 0-2.5-2.5M3 12h16a2.5 2.5 0 1 1-2.5 2.5M5 16h7a2.5 2.5 0 1 1-2.5 2.5"/>',
+    'precipitation_mm':'<path d="M6 16h12a4 4 0 0 0 0-8 6 6 0 0 0-11-1 4.5 4.5 0 0 0-1 9ZM8 19l-1 2m6-2-1 2m6-2-1 2"/>',
+    'rain_probability':'<path d="M3 12a9 9 0 0 1 18 0H3Zm9 0v7a2 2 0 0 0 4 0M12 3V2"/>',
+    'humidity_pct':'<path d="M12 3C9 7 5 11 5 15a7 7 0 0 0 14 0c0-4-4-8-7-12Z"/><path d="M8 15a4 4 0 0 0 3 4"/>',
+    'uv_index':'<circle cx="12" cy="12" r="4"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2"/>',
+    'wind_speed_ms':'<path d="M3 8h12a2.5 2.5 0 1 0-2.5-2.5M3 12h16a2.5 2.5 0 1 1-2.5 2.5M5 16h7a2.5 2.5 0 1 1-2.5 2.5"/>',
+    'wind_direction_deg':'<circle cx="12" cy="12" r="9"/><path d="m16 8-2 6-6 2 2-6 6-2Z"/>',
+    'brand':'<circle cx="14" cy="8" r="4"/><path d="M14 1v2m7 5h2m-4-5 1.5-1.5M7 20h11a4 4 0 1 0-.3-8A6 6 0 0 0 7 11a4.5 4.5 0 0 0 0 9Z"/>',
+}
+METRIC_ACCENTS=dict(zip(METRICS,[PALETTE[i] for i in (2,1,5,0,0,6,3,5)]))
+SHORT_LABELS={'temperature_c':'Temperature','aqi':'Air quality · US AQI estimate','precipitation_mm':'Hourly precipitation','rain_probability':'Rain probability','humidity_pct':'Relative humidity','uv_index':'UV index','wind_speed_ms':'Wind speed','wind_direction_deg':'Wind direction'}
+
+
+def html_block(markup):
+    # Only static UI markup and HTML-escaped presentation values enter this helper.
+    st.markdown(markup,unsafe_allow_html=True)
+
+
+def svg_icon(key):
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+ICON_PATHS[key]+'</svg>'
+
+
+def page_heading(page,city):
+    heading,description=PAGE_DETAILS[page]
+    html_block(f"""<div class="aw-page-heading"><div><div class="aw-eyebrow">AGENTWEATHER / {escape(page.upper())}</div><h1>{escape(heading)}</h1><p>{escape(description)}</p></div><div class="aw-chip"><span class="aw-dot"></span>{escape(city)} · {escape(tz)}</div></div>""")
+
+
+def metric_card(metric,value=None):
+    unit=METRICS[metric][1]
+    number='—' if value is None else f'{float(value):.1f}'
+    note='No verified value' if value is None else 'First forecast hour'
+    # Color and icon come exclusively from constant dictionaries.
+    html_block(f"""<div class="aw-kpi" style="--metric-accent:{METRIC_ACCENTS[metric]}"><div class="aw-kpi-top"><span class="aw-kpi-icon">{svg_icon(metric)}</span></div><div class="aw-kpi-label">{escape(SHORT_LABELS[metric])}</div><div class="aw-kpi-value">{escape(number)} <span class="aw-kpi-unit">{escape(unit)}</span></div><div class="aw-kpi-note">{escape(note)}</div></div>""")
+
+
+def overview_hero(result):
+    frame=result['frame']
+    available=not frame.empty
+    temps=frame.loc[frame.metric.eq('temperature_c'),'prediction'] if available else pd.Series(dtype=float)
+    temp_range=f'{temps.min():.0f}° – {temps.max():.0f}°' if not temps.empty else '—'
+    status='VERIFIED EXPERIMENTAL FORECAST' if result['fresh'] else 'LAST VERIFIED ISSUE · NOT CURRENT' if available else 'AWAITING VERIFIED FORECAST'
+    text=(f"Model context: {caption_time(result['origin'])}. 24 hourly horizons across eight predicted outputs."
+          if available else 'No complete verified forecast is available. The dashboard will display predictions once the cloud pipeline publishes a complete batch.')
+    html_block(f"""<div class="aw-hero"><div class="aw-hero-copy"><div class="aw-eyebrow"><span class="aw-dot"></span>{escape(status)}</div><h2>{escape(city)} weather outlook</h2><p>{escape(text)}</p></div><div class="aw-hero-data"><div class="aw-hero-label">24-hour temperature range</div><div class="aw-hero-value">{escape(temp_range)}</div><div class="aw-hero-note">{escape('Model estimate · °C' if available else 'Awaiting model output')}</div></div></div>""")
+    if available:
+        first=frame.valid_at.min()
+        st.caption(('First forecast hour' if result['fresh'] else 'Last verified issue — first hour')+' · '+caption_time(first))
+    else:
+        first=None
+        st.caption('First forecast hour · awaiting verified data')
+    for block in (list(METRICS)[:4],list(METRICS)[4:]):
+        for col,metric in zip(st.columns(4),block):
+            value=None
+            if available:
+                row=frame.loc[frame.metric.eq(metric)&frame.valid_at.eq(first)].iloc[0]
+                value=row.prediction*(100 if metric=='rain_probability' else 1)
+            with col:metric_card(metric,value)
+
 
 @st.cache_data(ttl=300,max_entries=16,show_spinner=False)
 def snapshot(page,city,storage_version):
@@ -60,8 +140,16 @@ def choose_metric(label,key):
 
 
 def chart(fig):
-    fig.update_layout(margin=dict(l=12,r=12,t=38,b=12),height=360,legend_title_text='')
-    st.plotly_chart(fig,use_container_width=True)
+    fig.update_layout(template=THEME.plot_template,paper_bgcolor=THEME.panel,plot_bgcolor=THEME.panel,
+        font=dict(color=THEME.muted,size=12),title_font=dict(color=THEME.text,size=17),
+        margin=dict(l=24,r=22,t=55,b=40),height=365,legend_title_text='',
+        legend=dict(orientation='h',y=-0.22),hoverlabel=dict(bgcolor=THEME.panel2,font_color=THEME.text),
+        colorway=PALETTE)
+    fig.update_xaxes(gridcolor=THEME.line,linecolor=THEME.line,zerolinecolor=THEME.line,automargin=True)
+    fig.update_yaxes(gridcolor=THEME.line,linecolor=THEME.line,zerolinecolor=THEME.line,automargin=True)
+    fig.update_traces(selector=dict(type='scatter'),marker=dict(size=6),line=dict(width=2.6))
+    fig.update_traces(selector=dict(type='bar'),marker_line_width=0,opacity=.88)
+    st.plotly_chart(fig,use_container_width=True,theme=None,config={'displaylogo':False,'responsive':True})
 
 
 def forecast_status():
@@ -136,44 +224,58 @@ except ConfigError:
     st.error('City configuration missing or invalid. Set CITY, LATITUDE, LONGITUDE and CITY_TIMEZONE.');st.stop()
 
 with st.sidebar:
-    st.title('🌤️ AgentWeather')
-    st.caption('AI-powered weather intelligence')
-    st.markdown('---')
-    page=st.radio('Explore',list(GROUPS),label_visibility='collapsed')
-    st.markdown('---')
-    st.caption(f'{city} · {tz}')
-    st.caption('Read-only dashboard · 5-minute data cache')
-    st.caption('Pipeline execution and credentials remain server-side.')
+    html_block(f'<div class="aw-brand"><div class="aw-logo">{svg_icon("brand")}</div><div><div class="aw-brand-name">AgentWeather</div><div class="aw-brand-sub">Weather intelligence</div></div></div>')
+    if st.session_state.get('aw_page') not in GROUPS:
+        st.session_state['aw_page']='Overview'
+    page=st.session_state['aw_page']
+    for section,pages in (('Workspace',list(GROUPS)[:3]),('Analytics',list(GROUPS)[3:6]),('Operations',list(GROUPS)[6:])):
+        html_block(f'<div class="aw-side-label">{escape(section)}</div>')
+        for target in pages:
+            st.button(f'{NAV_ICONS[target]}   {target}',key='aw_nav_'+target,
+                      type='primary' if target==page else 'secondary',use_container_width=True,
+                      on_click=lambda target=target:st.session_state.update(aw_page=target))
+    html_block('<div class="aw-side-label">Appearance</div>')
+    st.selectbox('Color theme', list(THEMES), key='aw_theme', label_visibility='collapsed')
+    swatches=''.join(f'<i style="background:{c}" aria-hidden="true"></i>' for c in (THEME.bg,THEME.panel2,THEME.accent,THEME.accent2))
+    html_block(f'<div class="aw-theme-preview"><span>{escape(st.session_state["aw_theme"])}</span><div class="aw-theme-swatches">{swatches}</div></div>')
+    html_block('<div class="aw-side-label">Data connection</div>')
+    html_block(f'<div class="aw-sidebar-status"><div class="aw-location"><span class="aw-dot"></span>{escape(city)}</div><small>{escape(tz)}<br>Hopsworks · Read-only access<br>Cloud snapshot cache: 5 min</small></div>')
+    html_block('<div class="aw-side-footer">Educational prototype · Credentials and pipeline execution remain server-side.</div>')
 
-st.title(f'{page} · {city}')
+page_heading(page,city)
 with st.spinner('Reading Hopsworks…'):
     data=snapshot(page,city,os.getenv("AGENTWEATHER_STORAGE_VERSION","1"))
-st.caption('Cloud snapshot fetched: '+caption_time(as_timestamp(data['fetched_at'])))
+html_block(f'<div class="aw-snapshot"><span class="aw-dot"></span> Cloud snapshot fetched: {escape(caption_time(as_timestamp(data["fetched_at"])))} · Storage V{escape(os.getenv("AGENTWEATHER_STORAGE_VERSION","1"))}</div>')
 if 'connection' in data['errors']:
     st.error('Hopsworks connection unavailable ('+data['errors']['connection']+'). Check private app configuration and cloud access. No synthetic data will be shown.')
 
 if page=='Overview':
     result=forecast_status()
+    overview_hero(result)
+    html_block('<div class="aw-section-label">Forecast explorer</div>')
+    st.subheader('The next 24 hours')
     if not result['frame'].empty:
-        frame=result['frame']; first=frame.valid_at.min()
-        st.subheader(('First forecast hour' if result['fresh'] else 'Last verified issue — first hour')+' · '+caption_time(first))
-        for block in (list(METRICS)[:4],list(METRICS)[4:]):
-            for col,metric in zip(st.columns(4),block):
-                label,unit=METRICS[metric];r=frame.loc[frame.metric.eq(metric)&frame.valid_at.eq(first)].iloc[0]
-                value=r.prediction*(100 if metric=='rain_probability' else 1)
-                col.metric(label,f'{value:.1f} {unit}')
-        forecast_plot(result,'temperature_c')
-    st.subheader('Weather report')
-    unavailable('weather_reports');reports=table('weather_reports')
-    if reports.empty:st.info('Weather Report Agent has not published a report yet.')
+        metric=choose_metric('Explore a weather metric','overview_forecast')
+        forecast_plot(result,metric)
     else:
-        r=reports.assign(_time=dt(reports.logged_at)).sort_values('_time').iloc[-1]
-        match=bool(result['fresh'] and str(r.forecast_run_id)==str(result['run_id']))
-        if not match:st.warning('This is the last saved report, not a report for the current verified forecast.')
-        st.caption(f"Published {caption_time(r['_time'])} · Method: {r.method}")
-        # Render as literal text: no untrusted HTML, images or external links.
-        st.text(str(r.report_text))
-    show_alerts(result)
+        st.info('Hourly charts will appear after a complete verified forecast is published.')
+    html_block('<div class="aw-section-label">Agent intelligence</div>')
+    report_col,alert_col=st.columns([1.15,1])
+    with report_col:
+        with st.container(border=True):
+            st.subheader('Weather report')
+            unavailable('weather_reports');reports=table('weather_reports')
+            if reports.empty:st.info('Weather Report Agent has not published a report yet.')
+            else:
+                r=reports.assign(_time=dt(reports.logged_at)).sort_values('_time').iloc[-1]
+                match=bool(result['fresh'] and str(r.forecast_run_id)==str(result['run_id']))
+                if not match:st.warning('This is the last saved report, not a report for the current verified forecast.')
+                st.caption(f"Published {caption_time(r['_time'])} · Method: {r.method}")
+                # Render as literal text: no untrusted HTML, images or external links.
+                st.text(str(r.report_text))
+    with alert_col:
+        with st.container(border=True):
+            show_alerts(result)
 
 elif page=='24-hour forecasts':
     result=forecast_status()
@@ -236,7 +338,7 @@ elif page=='Model performance':
         q=f.loc[f.metric.eq(metric)&f.split.eq(split)&pd.to_numeric(f.horizon_hours,errors='coerce').eq(h)]
         score='brier' if metric=='rain_probability' else 'angular_mae' if metric=='wind_direction_deg' else 'rmse'
         if not q.empty:
-            chart(px.bar(q,x='model_name',y=score,title=f'{score.upper()} · lower is better',color='model_name'))
+            chart(px.bar(q,x='model_name',y=score,title=f'{score.upper()} · lower is better',color='model_name',color_discrete_sequence=PALETTE))
             display_table(q[[c for c in ('model_name','model_version','rmse','mae','r2','brier','angular_mae','sample_count','selected') if c in q]])
         else:st.info('No comparable evaluation rows found.')
         st.caption('Baseline is previous-day persistence. Wind direction RMSE/MAE/R² use circular components. Model selection is validation-only; test results are held out.')
@@ -265,7 +367,7 @@ elif page=='Drift monitoring':
         if m is not None:x=x.loc[x.metric.eq(m)]
         v=x.assign(score=pd.to_numeric(x.score,errors='coerce'),threshold=pd.to_numeric(x.threshold,errors='coerce')).dropna(subset=['score']).sort_values('logged_at')
         if not v.empty:
-            v['Time']=v.logged_at.map(caption_time);chart(px.line(v,x='Time',y=['score','threshold'],title='Observed drift score vs threshold',markers=True))
+            v['Time']=v.logged_at.map(caption_time);chart(px.line(v,x='Time',y=['score','threshold'],title='Observed drift score vs threshold',markers=True,color_discrete_sequence=PALETTE))
         display_table(x.head(200));st.subheader('Retraining actions');display_table(f.loc[f.drift_type.eq('training_request')].head(100))
     st.caption('PSI measures data shift; model-error comparisons use matured +24-hour forecasts. Cross-source proxy errors and insufficient labels are limitations, not evidence of no drift.')
 
@@ -277,4 +379,4 @@ elif page=='Failures':
     st.caption('Only recorded failures are shown. A cloud outage can prevent writes; inspect GitHub Actions run logs separately. Raw error strings, prompt text and responses remain private.')
 
 st.divider()
-st.caption('AgentWeather · Educational prototype · Sources: OpenWeather, AQICN/WAQI (NED Main Campus), Open-Meteo, ERA5 (ECMWF/Copernicus) and CAMS. Forecasts use modeled context; public display excludes raw station archives. Follow official advisories for decisions.')
+html_block('<div class="aw-footer"><div><strong>AgentWeather</strong> · Educational prototype<br>Sources: OpenWeather, AQICN/WAQI (NED Main Campus), Open-Meteo, ERA5 (ECMWF/Copernicus) and CAMS. Forecasts use modeled context; public display excludes raw station archives. Follow official advisories for decisions.</div><div>WEATHER INTELLIGENCE · 24H</div></div>')
