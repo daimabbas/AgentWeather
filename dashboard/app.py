@@ -13,14 +13,15 @@ import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
-from dashboard.data_access import METRICS,GROUPS,load_cloud,select_forecast,historical_frame,circular_mean,latest_eval,dt,page_cached
+from dashboard.data_access import METRICS,GROUPS,historical_frame,circular_mean,latest_eval,dt
+from dashboard.snapshot import load_snapshot,forecast_from_snapshot,MAX_AGE
 from dashboard.themes import THEMES, DEFAULT_THEME
 
 st.set_page_config(page_title='AgentWeather | Weather intelligence',page_icon='🌤️',layout='wide',initial_sidebar_state='expanded')
 # Environment variables from st.secrets are available in Community Cloud;
 # explicitly load only these keys before the shared config reads local .env.
 try:
-    for key in ('CITY','LATITUDE','LONGITUDE','CITY_TIMEZONE','HOPSWORKS_PROJECT','HOPSWORKS_HOST','HOPSWORKS_API_KEY','AGENTWEATHER_STORAGE_VERSION'):
+    for key in ('CITY','LATITUDE','LONGITUDE','CITY_TIMEZONE','AGENTWEATHER_STORAGE_VERSION'):
         if key in st.secrets and str(st.secrets[key]).strip():
             os.environ[key]=str(st.secrets[key])
 except FileNotFoundError:
@@ -127,7 +128,10 @@ def display_table(df):
 
 def unavailable(group):
     reason=data['errors'].get(group)
-    if reason:st.warning(f'{group}: {reason}. Check the corresponding pipeline in Hopsworks or GitHub Actions.')
+    if reason:
+        stamp=data.get('group_times',{}).get(group)
+        old=f' Last available data: {caption_time(as_timestamp(stamp))}.' if stamp else ''
+        st.warning(f'{group}: {reason}.{old} Check the snapshot publisher or corresponding pipeline in GitHub Actions.')
 
 
 def choose_metric(label,key):
@@ -149,7 +153,7 @@ def chart(fig):
 
 def forecast_status():
     unavailable('forecast_ledger');unavailable('agent_decision_log')
-    result=select_forecast(table('forecast_ledger'),table('agent_decision_log'),decision_read_ok='agent_decision_log' in data['tables'])
+    result=forecast_from_snapshot(data)
     if result['frame'].empty:
         st.warning('No complete verified 24-hour forecast is available. Complete Steps 14–18 and resolve any failed cloud writes.')
     elif not result['fresh']:
@@ -195,7 +199,7 @@ def show_alerts(result):
     verified=not d.empty and {'run_id','decision'}.issubset(d) and bool((d.run_id.eq(result['run_id'])&d.decision.eq('alerts_checked')).any())
     if not verified:
         st.info('Alert Agent completion has not been verified for this forecast.');return
-    if 'weather_alerts' not in data['tables']:
+    if 'weather_alerts' not in data['tables'] or 'weather_alerts' in data['errors']:
         st.info('Alert table is unavailable; absence of a record is not proof that conditions are safe.');return
     f=f.loc[f.run_id.eq(result['run_id'])].copy() if 'run_id' in f else pd.DataFrame()
     if 'expires_at' in f:f=f.loc[dt(f.expires_at)>pd.Timestamp.now(tz='UTC')]
@@ -234,19 +238,22 @@ with st.sidebar:
     swatches=''.join(f'<i style="background:{c}" aria-hidden="true"></i>' for c in (THEME.bg,THEME.panel2,THEME.accent,THEME.accent2))
     html_block(f'<div class="aw-theme-preview"><span>{escape(st.session_state["aw_theme"])}</span><div class="aw-theme-swatches">{swatches}</div></div>')
     html_block('<div class="aw-side-label">Data connection</div>')
-    html_block(f'<div class="aw-sidebar-status"><div class="aw-location"><span class="aw-dot"></span>{escape(city)}</div><small>{escape(tz)}<br>Hopsworks · Read-only access<br>Shared data cache: 5 min<br>Historical analytics: 30 min</small></div>')
+    html_block(f'<div class="aw-sidebar-status"><div class="aw-location"><span class="aw-dot"></span>{escape(city)}</div><small>{escape(tz)}<br>Published cloud snapshot<br>Hourly pipeline updates<br>Shared snapshot cache: 1 min</small></div>')
     html_block('<div class="aw-side-footer">Educational prototype · Credentials and pipeline execution remain server-side.</div>')
 
 page_heading(page,city)
-if page_cached(page,city):
-    data=load_cloud(page,city)
-else:
-    with st.spinner('Fetching uncached cloud data…'):
-        data=load_cloud(page,city)
-cache_label='Shared cache' if data['cache_hit'] else 'Cloud / cache'
-html_block(f'<div class="aw-snapshot"><span class="aw-dot"></span> Oldest snapshot: {escape(caption_time(as_timestamp(data["fetched_at"])))} · {cache_label} · Storage V{escape(os.getenv("AGENTWEATHER_STORAGE_VERSION","1"))}</div>')
+# Navigation and theme changes never call the cloud SDK.
+data=load_snapshot(city)
+cache_label='Shared snapshot cache' if data['cache_hit'] else 'Published snapshot'
+html_block(f'<div class="aw-snapshot"><span class="aw-dot"></span> Published: {escape(caption_time(as_timestamp(data["fetched_at"])))} · {cache_label} · Storage V{escape(os.getenv("AGENTWEATHER_STORAGE_VERSION","2"))}</div>')
+if not data['snapshot_available']:
+    st.warning(data['snapshot_note'])
+elif not data['transport_ok']:
+    st.warning(data['snapshot_note'])
+elif pd.Timestamp.now(tz='UTC')-as_timestamp(data['fetched_at'])>MAX_AGE:
+    st.warning('The published snapshot is older than expected. Forecasts are shown as historical, not current.')
 if 'connection' in data['errors']:
-    st.error('Hopsworks connection unavailable ('+data['errors']['connection']+'). Check private app configuration and cloud access. No synthetic data will be shown.')
+    st.warning('Cloud was unavailable at publication. Prior data is labelled with its original snapshot time.')
 
 if page=='Overview':
     result=forecast_status()
@@ -267,7 +274,7 @@ if page=='Overview':
             if reports.empty:st.info('Weather Report Agent has not published a report yet.')
             else:
                 r=reports.assign(_time=dt(reports.logged_at)).sort_values('_time').iloc[-1]
-                match=bool(result['fresh'] and str(r.forecast_run_id)==str(result['run_id']))
+                match=bool(result['fresh'] and 'weather_reports' not in data['errors'] and str(r.forecast_run_id)==str(result['run_id']))
                 if not match:st.warning('This is the last saved report, not a report for the current verified forecast.')
                 st.caption(f"Published {caption_time(r['_time'])} · Method: {r.method}")
                 # Render as literal text: no untrusted HTML, images or external links.
@@ -296,13 +303,13 @@ elif page=='Agent activity':
     st.subheader('LLM calls');unavailable('agent_call_log');calls=table('agent_call_log')
     if not calls.empty:
         a,b,c=st.columns(3);a.metric('Recorded calls',len(calls));b.metric('Successful calls',int(calls.status.eq('ok').sum()));lat=pd.to_numeric(calls.latency_ms,errors='coerce');c.metric('Average latency',f'{lat.mean():.0f} ms' if lat.notna().any() else 'N/A')
-    display_table(calls.head(100));st.caption('Prompts and responses are retained privately in Hopsworks, not published.')
+    display_table(calls.head(100));st.caption('Recent published calls only. Full history, prompts and responses are retained privately in Hopsworks.')
 
 elif page=='Historical EDA':
     unavailable('weather_features'); f=historical_frame(table('weather_features'))
     if f.empty:st.info('No historical feature records. Complete Steps 8–11.')
     else:
-        st.caption('ERA5 weather / CAMS Global air-quality model estimates via Open-Meteo. Not station observations. Rain occurrence is derived using ≥0.1 mm/hour; it is not observed probability.')
+        st.caption('Up to 180 days of ERA5 weather / CAMS Global air-quality model estimates via Open-Meteo. Not station observations. Rain occurrence is derived using ≥0.1 mm/hour; it is not observed probability.')
         a,b,c=st.columns(3);a.metric('Hourly records',f'{len(f):,}');b.metric('Rain-event hours',f"{f.rain_event.sum():.0f}" if f.rain_event.notna().any() else 'N/A');c.metric('Period',f"{(f.timestamp.max()-f.timestamp.min()).days+1} days")
         metric=st.selectbox('Analyze metric',[m for m in METRICS if m!='rain_probability']+['rain_event'],format_func=lambda m:'Rain occurrence (probability training label)' if m=='rain_event' else METRICS[m][0]);v=f[metric]
         st.caption('Period: '+caption_time(f.timestamp.min())+' – '+caption_time(f.timestamp.max()))
@@ -375,7 +382,7 @@ elif page=='Failures':
         st.subheader(label);unavailable(name);f=table(name)
         if name=='agent_call_log' and not f.empty:f=f.loc[~f.status.eq('ok')]
         display_table(f.head(200))
-    st.caption('Only recorded failures are shown. A cloud outage can prevent writes; inspect GitHub Actions run logs separately. Raw error strings, prompt text and responses remain private.')
+    st.caption('Only recent published failures are shown. A cloud outage can prevent writes; inspect GitHub Actions run logs separately. Raw error strings, prompt text and responses remain private.')
 
 st.divider()
-html_block('<div class="aw-footer"><div><strong>AgentWeather</strong> · Educational prototype<br>Sources: OpenWeather, AQICN/WAQI (NED Main Campus), Open-Meteo, ERA5 (ECMWF/Copernicus) and CAMS. Forecasts use modeled context; public display excludes raw station archives. Follow official advisories for decisions.</div><div>WEATHER INTELLIGENCE · 24H</div></div>')
+html_block('<div class="aw-footer"><div><strong>AgentWeather</strong> · Educational prototype<br>Sources: OpenWeather, AQICN/WAQI (NED Main Campus), <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a>, ERA5 (ECMWF/Copernicus) and CAMS. Modeled source data cleaned and projected under <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a>. Forecasts use modeled context; public display excludes raw station archives. Follow official advisories for decisions.</div><div>WEATHER INTELLIGENCE · 24H</div></div>')

@@ -1,0 +1,99 @@
+name: AgentWeather dashboard snapshot
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ['AgentWeather hourly pipeline', 'AgentWeather daily or drift training']
+    types: [completed]
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: agentweather-dashboard-snapshot
+  cancel-in-progress: false
+jobs:
+  publish:
+    # Only trusted main/default-branch runs; never consume artifacts or code
+    # from the triggering workflow. Manual runs must also use default branch.
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch) ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.head_branch == github.event.repository.default_branch &&
+       (github.event.workflow_run.event == 'workflow_dispatch' ||
+        (github.event.workflow_run.event == 'schedule' && vars.AGENTWEATHER_AUTOMATION_ENABLED == '1')) &&
+       github.event.workflow_run.conclusion != 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CITY: ${{ vars.CITY || 'Karachi' }}
+      LATITUDE: ${{ vars.LATITUDE || '24.8607' }}
+      LONGITUDE: ${{ vars.LONGITUDE || '67.0011' }}
+      CITY_TIMEZONE: ${{ vars.CITY_TIMEZONE || 'Asia/Karachi' }}
+      HOPSWORKS_PROJECT: ${{ vars.HOPSWORKS_PROJECT || 'daim_agentweather' }}
+      HOPSWORKS_HOST: ${{ vars.HOPSWORKS_HOST }}
+      AGENTWEATHER_STORAGE_VERSION: ${{ vars.AGENTWEATHER_STORAGE_VERSION || '2' }}
+      AGENTWEATHER_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      AGENTWEATHER_HOURLY_RESULT: ${{ github.event.workflow_run.name == 'AgentWeather hourly pipeline' && github.event.workflow_run.conclusion || '' }}
+      HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install read-only snapshot dependencies
+        run: |
+          python -m pip install --timeout 30 --retries 2 'pandas>=2.2,<3' numpy requests python-dotenv tzdata 'hopsworks[python]==5.2.5'
+          if [ "$AGENTWEATHER_STORAGE_VERSION" = "2" ]; then
+            python -m pip install --timeout 30 --retries 2 --only-binary=hops-deltalake hops-deltalake
+          fi
+      - name: Retrieve last published snapshot if available
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --heads origin refs/heads/dashboard-data > /dev/null; then
+            git fetch --no-tags origin refs/heads/dashboard-data:refs/remotes/origin/dashboard-data
+            git show origin/dashboard-data:snapshot.json > "$RUNNER_TEMP/previous-dashboard.json"
+          fi
+      - name: Build and validate public dashboard snapshot
+        run: |
+          python -m scripts.publish_dashboard_snapshot --output "$RUNNER_TEMP/snapshot.json" --previous "$RUNNER_TEMP/previous-dashboard.json"
+      - name: Publish snapshot to separate data branch
+        run: |
+          set -euo pipefail
+          if git show-ref --verify --quiet refs/remotes/origin/dashboard-data; then
+            git switch --detach origin/dashboard-data
+            # Refuse to publish on a branch containing application/private files.
+            if [ "$(git ls-files)" != "snapshot.json" ]; then
+              echo '[FAIL] dashboard-data branch must contain only snapshot.json.'
+              exit 1
+            fi
+          else
+            git switch --orphan dashboard-data
+          fi
+          cp "$RUNNER_TEMP/snapshot.json" snapshot.json
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- snapshot.json
+          if git diff --cached --quiet; then
+            echo '[PASS] Snapshot unchanged.'
+          else
+            git commit -m 'Publish sanitized AgentWeather dashboard snapshot'
+            git push origin HEAD:refs/heads/dashboard-data
+          fi
+          echo '[PASS] Dashboard snapshot published. Forecast freshness is reported separately.'
+      - name: Report cloud verification status
+        run: |
+          python - "$RUNNER_TEMP/snapshot.json" <<'PY'
+          import json,sys
+          data=json.load(open(sys.argv[1],encoding='utf-8'))
+          f=data['forecast_verification']; errors=data['errors']
+          print('Verified forecast batch:',f.get('verified',False))
+          print('Fresh at publication:',f.get('fresh_at_publish',False))
+          print('Unavailable groups:',', '.join(errors) or 'none')
+          if any(k in errors for k in ('connection','forecast_ledger','agent_decision_log')):
+              print('[FAIL] Snapshot published with explicit cloud-read errors; no current forecast claimed.')
+              sys.exit(1)
+          if not f.get('fresh_at_publish'): print('[WARN] Snapshot is available, but no fresh verified forecast was available.')
+          PY
