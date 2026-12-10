@@ -2,6 +2,11 @@
 No live API requests, forecast generation, training or feature-store writes.
 """
 import json
+import os
+import time
+import hashlib
+from collections import OrderedDict
+from copy import deepcopy
 from threading import RLock
 from pathlib import Path
 
@@ -60,59 +65,215 @@ def public_table(group, frame):
     return out
 
 
-def load_cloud(page, city):
-    from agentweather.models.registry import connect_registry, versions
+# Shared, process-local read cache. The forecast ledger and decision log are
+# refreshed as one unit so different pages use the same verification evidence.
+CACHE_LOCK = RLock()
+CACHE = OrderedDict()
+CACHE_MAX = 64
+LIVE_TTL = 300
+HISTORY_TTL = 1800
+ERROR_TTL = 15
+BUNDLE_TTL = 3600
+CORE = ('forecast_ledger', 'agent_decision_log')
+
+
+def cache_scope(city):
+    # Separate projects, credentials, storage versions and cities. Do not put
+    # credentials in cache keys, logs, or returned data.
+    fingerprint = hashlib.sha256(os.getenv('HOPSWORKS_API_KEY', '').encode()).hexdigest()
+    return (city, os.getenv('HOPSWORKS_HOST', ''), os.getenv('HOPSWORKS_PROJECT', ''),
+            os.getenv('AGENTWEATHER_STORAGE_VERSION', '1'), fingerprint)
+
+
+def cache_get(key):
+    with CACHE_LOCK:
+        entry = CACHE.get(key)
+        if entry is None:
+            return None
+        expires, value = entry
+        if time.monotonic() >= expires:
+            CACHE.pop(key, None)
+            return None
+        CACHE.move_to_end(key)
+        return deepcopy(value)
+
+
+def cache_put(key, value, ttl):
+    with CACHE_LOCK:
+        CACHE[key] = (time.monotonic() + ttl, deepcopy(value))
+        CACHE.move_to_end(key)
+        while len(CACHE) > CACHE_MAX:
+            CACHE.popitem(last=False)
+
+
+def clear_read_cache():
+    """For tests or operator-controlled invalidation, never changes cloud data."""
+    with CACHE_LOCK:
+        CACHE.clear()
+
+
+def page_units(page):
+    groups = GROUPS[page]
+    units = []
+    if any(g in CORE for g in groups):
+        units.append(CORE)
+    units.extend((g,) for g in groups if g not in CORE)
+    if page in ('Model performance', 'Explainability'):
+        units.append(('registry',))
+    return units
+
+
+def page_cached(page, city):
+    # Avoid copying cached DataFrames merely to decide whether to show a spinner.
+    scope = cache_scope(city)
+    with CACHE_LOCK:
+        now = time.monotonic()
+        return all((scope, u) in CACHE and CACHE[(scope, u)][0] > now
+                   for u in page_units(page))
+
+
+def _connect():
+    from agentweather.models.registry import connect_registry
     from agentweather.data.store import quiet_sdk
-    out = {'tables': {}, 'errors': {}, 'active': None, 'explanations': pd.DataFrame(),
-           'fetched_at': pd.Timestamp.now(tz='UTC').isoformat()}
-    with SDK_LOCK:
+    store, registry = connect_registry()
+    with quiet_sdk():
+        groups = {g.name for g in store.fs.get_feature_groups() if int(g.version) == store.version}
+    return store, registry, groups
+
+
+def _history_columns():
+    return ['timestamp_utc', *['raw_'+m for m in METRICS if m != 'rain_probability']]
+
+
+def _read_group(store, group, city):
+    if group == 'weather_features':
+        # EDA only needs a few raw modeled columns, not 132 engineered inputs.
+        # Use server projection when supported; keep the proven read path as
+        # fallback for SDKs / query services that cannot project Delta tables.
+        from agentweather.data.store import quiet_sdk
+        cols = ['city', 'dataset', 'weather_source', 'air_source', *_history_columns()]
         try:
-            store, registry = connect_registry()
             with quiet_sdk():
-                groups = {g.name for g in store.fs.get_feature_groups() if int(g.version) == store.version}
+                fg = store.fs.get_feature_group(name=group, version=store.version)
+                frame = fg.select(cols).read(dataframe_type='pandas')
+            if not set(cols).issubset(frame.columns):
+                raise ValueError('Projected historical schema incomplete')
+        except Exception:
+            frame = store.read(group)
+    else:
+        frame = store.read(group)
+    if 'city' not in frame:
+        raise ValueError('City column missing')
+    frame = frame.loc[frame.city.eq(city)].copy()
+    if group == 'weather_features':
+        frame = frame.loc[frame.dataset.eq(HISTORICAL) & frame.weather_source.eq('open_meteo_era5') & frame.air_source.eq('open_meteo_cams_global')]
+        frame = frame.loc[:, _history_columns()].copy()
+    elif group in PUBLIC_COLUMNS:
+        frame = public_table(group, frame)
+    return frame
+
+
+def _read_registry(registry, scope, city):
+    from agentweather.models.registry import versions
+    from agentweather.data.store import quiet_sdk
+    models = versions(registry, 'agentweather_champions')
+    if not models:
+        raise ValueError('No active registry manifest')
+    model = max(models, key=lambda x: int(x.version))
+    key = (scope, ('registry_bundle', int(model.version)))
+    cached = cache_get(key)
+    if cached is not None:
+        return cached
+    with quiet_sdk():
+        path = Path(model.download())
+    active = json.loads((path/'champion_manifest.json').read_text(encoding='utf-8'))
+    if active.get('city') != city or active.get('status') != 'registered':
+        raise ValueError('Wrong city or unregistered manifest')
+    result = {'active': {'run_id':active['run_id'], 'version':int(model.version),
+                         'champions': {k:{'model_name':v['model_name'],'model_version':v['model_version']}
+                                       for k,v in active['champions'].items()},
+                         'created_at':active.get('created_at','')},
+              'explanations': pd.DataFrame(), 'explanation_error': None}
+    try:
+        exp = pd.read_csv(path/'explanations'/'model_explanations.csv')
+        result['explanations'] = exp[['model_name','method','metric','horizon_hours','feature','importance']].copy()
+    except Exception as exc:
+        # Missing explanations must not hide a valid champion manifest.
+        result['explanation_error'] = type(exc).__name__
+    cache_put(key, result, BUNDLE_TTL if not result['explanation_error'] else ERROR_TTL)
+    return result
+
+
+def _fetch_unit(unit, store, registry, groups, scope, city):
+    out = {'tables': {}, 'errors': {}, 'active': None, 'explanations': pd.DataFrame(),
+           'explanation_error': None}
+    if unit == ('registry',):
+        try:
+            out.update(_read_registry(registry, scope, city))
         except Exception as exc:
-            out['errors']['connection'] = type(exc).__name__
-            return out
-        for group in GROUPS[page]:
+            out['errors']['registry'] = type(exc).__name__
+    else:
+        for group in unit:
             if group not in groups:
                 out['errors'][group] = 'Group not created yet'
                 continue
             try:
-                frame = store.read(group)
-                if 'city' not in frame:
-                    raise ValueError('City column missing')
-                frame = frame.loc[frame.city.eq(city)].copy()
-                if group == 'weather_features':
-                    # Do not publish station AQI readings or recent provider inputs.
-                    frame = frame.loc[frame.dataset.eq(HISTORICAL) & frame.weather_source.eq('open_meteo_era5') & frame.air_source.eq('open_meteo_cams_global')]
-                    keep = ['timestamp_utc', *['raw_'+m for m in METRICS if m != 'rain_probability']]
-                    frame = frame.loc[:, keep].copy()
-                elif group in PUBLIC_COLUMNS:
-                    frame = public_table(group, frame)
-                out['tables'][group] = frame
+                out['tables'][group] = _read_group(store, group, city)
             except Exception as exc:
                 out['errors'][group] = type(exc).__name__
-        if page in ('Model performance','Explainability'):
-            try:
-                models = versions(registry, 'agentweather_champions')
-                if not models:
-                    out['errors']['registry'] = 'No active registry manifest'
+    out['fetched_at'] = pd.Timestamp.now(tz='UTC').isoformat()
+    return out
+
+
+def load_cloud(page, city):
+    """Fetch only uncached data needed by this page; no model or cloud writes."""
+    scope = cache_scope(city)
+    units = page_units(page)
+    pieces = {unit: cache_get((scope, unit)) for unit in units}
+    was_cached = all(value is not None for value in pieces.values())
+    connection_error = None
+    if not was_cached:
+        # A fully cached page never waits for a different session's SDK call.
+        # Keep SDK calls serialized; the client has process-global internals.
+        with SDK_LOCK:
+            missing = [unit for unit in units if pieces[unit] is None]
+            for unit in missing:
+                pieces[unit] = cache_get((scope, unit))
+            missing = [unit for unit in missing if pieces[unit] is None]
+            if missing:
+                try:
+                    store, registry, groups = _connect()
+                except Exception as exc:
+                    connection_error = type(exc).__name__
                 else:
-                    m = max(models, key=lambda x: int(x.version))
-                    with quiet_sdk():
-                        path = Path(m.download())
-                    active = json.loads((path/'champion_manifest.json').read_text(encoding='utf-8'))
-                    if active.get('city') != city or active.get('status') != 'registered':
-                        raise ValueError('Wrong city or unregistered manifest')
-                    out['active'] = {'run_id':active['run_id'], 'version':int(m.version),
-                                     'champions': {k:{'model_name':v['model_name'],'model_version':v['model_version']}
-                                                   for k,v in active['champions'].items()},
-                                     'created_at':active.get('created_at','')}
-                    if page == 'Explainability':
-                        exp = pd.read_csv(path/'explanations'/'model_explanations.csv')
-                        out['explanations'] = exp[['model_name','method','metric','horizon_hours','feature','importance']].copy()
-            except Exception as exc:
-                out['errors']['registry'] = type(exc).__name__
+                    for unit in missing:
+                        part = _fetch_unit(unit, store, registry, groups, scope, city)
+                        pieces[unit] = part
+                        ttl = HISTORY_TTL if unit == ('weather_features',) else LIVE_TTL
+                        if part['errors'] or part['explanation_error']:
+                            ttl = ERROR_TTL
+                        cache_put((scope, unit), part, ttl)
+    out = {'tables': {}, 'errors': {}, 'active': None, 'explanations': pd.DataFrame(),
+           'cache_hit': was_cached, 'fetched_at': None}
+    times = []
+    for unit, part in pieces.items():
+        if part is None:
+            for group in unit:
+                out['errors'][group] = 'Cloud read unavailable'
+            continue
+        out['tables'].update(part['tables'])
+        out['errors'].update(part['errors'])
+        if unit == ('registry',):
+            out['active'] = part['active']
+            if page == 'Explainability':
+                out['explanations'] = part['explanations']
+                if part['explanation_error']:
+                    out['errors']['registry'] = part['explanation_error']
+        times.append(part['fetched_at'])
+    if connection_error:
+        out['errors']['connection'] = connection_error
+    # Use oldest relevant retrieval time, never pretend a cache hit is a fresh read.
+    out['fetched_at'] = min(times) if times else None
     return out
 
 

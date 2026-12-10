@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
-from dashboard.data_access import METRICS,GROUPS,load_cloud,select_forecast,historical_frame,circular_mean,latest_eval,dt
+from dashboard.data_access import METRICS,GROUPS,load_cloud,select_forecast,historical_frame,circular_mean,latest_eval,dt,page_cached
 from dashboard.themes import THEMES, DEFAULT_THEME
 
 st.set_page_config(page_title='AgentWeather | Weather intelligence',page_icon='🌤️',layout='wide',initial_sidebar_state='expanded')
@@ -105,11 +105,6 @@ def overview_hero(result):
                 row=frame.loc[frame.metric.eq(metric)&frame.valid_at.eq(first)].iloc[0]
                 value=row.prediction*(100 if metric=='rain_probability' else 1)
             with col:metric_card(metric,value)
-
-
-@st.cache_data(ttl=300,max_entries=16,show_spinner=False)
-def snapshot(page,city,storage_version):
-    return load_cloud(page,city)
 
 
 def caption_time(value):
@@ -239,13 +234,17 @@ with st.sidebar:
     swatches=''.join(f'<i style="background:{c}" aria-hidden="true"></i>' for c in (THEME.bg,THEME.panel2,THEME.accent,THEME.accent2))
     html_block(f'<div class="aw-theme-preview"><span>{escape(st.session_state["aw_theme"])}</span><div class="aw-theme-swatches">{swatches}</div></div>')
     html_block('<div class="aw-side-label">Data connection</div>')
-    html_block(f'<div class="aw-sidebar-status"><div class="aw-location"><span class="aw-dot"></span>{escape(city)}</div><small>{escape(tz)}<br>Hopsworks · Read-only access<br>Cloud snapshot cache: 5 min</small></div>')
+    html_block(f'<div class="aw-sidebar-status"><div class="aw-location"><span class="aw-dot"></span>{escape(city)}</div><small>{escape(tz)}<br>Hopsworks · Read-only access<br>Shared data cache: 5 min<br>Historical analytics: 30 min</small></div>')
     html_block('<div class="aw-side-footer">Educational prototype · Credentials and pipeline execution remain server-side.</div>')
 
 page_heading(page,city)
-with st.spinner('Reading Hopsworks…'):
-    data=snapshot(page,city,os.getenv("AGENTWEATHER_STORAGE_VERSION","1"))
-html_block(f'<div class="aw-snapshot"><span class="aw-dot"></span> Cloud snapshot fetched: {escape(caption_time(as_timestamp(data["fetched_at"])))} · Storage V{escape(os.getenv("AGENTWEATHER_STORAGE_VERSION","1"))}</div>')
+if page_cached(page,city):
+    data=load_cloud(page,city)
+else:
+    with st.spinner('Fetching uncached cloud data…'):
+        data=load_cloud(page,city)
+cache_label='Shared cache' if data['cache_hit'] else 'Cloud / cache'
+html_block(f'<div class="aw-snapshot"><span class="aw-dot"></span> Oldest snapshot: {escape(caption_time(as_timestamp(data["fetched_at"])))} · {cache_label} · Storage V{escape(os.getenv("AGENTWEATHER_STORAGE_VERSION","1"))}</div>')
 if 'connection' in data['errors']:
     st.error('Hopsworks connection unavailable ('+data['errors']['connection']+'). Check private app configuration and cloud access. No synthetic data will be shown.')
 
