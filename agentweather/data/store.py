@@ -104,6 +104,7 @@ def kafka_details(exc):
 
 
 def safe_error(exc):
+    original = exc
     if isinstance(exc, StoreError):
         return redact(str(exc))
     # No arbitrary error messages, URLs, response bodies or object reprs.
@@ -121,6 +122,9 @@ def safe_error(exc):
             break
         seen.add(id(exc))
         parts.append(type(exc).__name__)
+    flight = flight_read_kind(original)
+    if flight:
+        parts.append('Flight category='+flight)
     return ' | '.join(parts)
 
 
@@ -167,13 +171,71 @@ def delta_transport_error(exc):
     return retryable
 
 
-def delta_retry(name, stage, action):
-    """Retry read/metadata requests only for recognized transport failures."""
+def exception_chain(exc):
+    """Inspect wrapper exceptions without printing their payloads."""
+    pending = [exc]
+    seen = set()
+    while pending:
+        item = pending.pop()
+        if not isinstance(item, BaseException) or id(item) in seen:
+            continue
+        seen.add(id(item))
+        yield item
+        pending.extend((item.__cause__, item.__context__))
+        pending.extend(a for a in item.args if isinstance(a, BaseException))
+        pending.append(getattr(item, 'reason', None))
+
+
+def flight_read_kind(exc):
+    """Classify Arrow Flight read failures without disclosing server messages.
+
+    A generic FlightServerError is not proof of a temporary outage. A small
+    number of read-only retries is safe; it is never an insert-retry signal.
+    """
+    chain = list(exception_chain(exc))
+    kinds = {type(e).__name__ for e in chain}
+    if not any(k.startswith('Flight') and k.endswith('Error') for k in kinds):
+        return None
+    text = ' '.join(str(e).lower() for e in chain)
+    if kinds & {'FlightUnauthenticatedError', 'FlightUnauthorizedError'} or any(
+            word in text for word in ('unauthorized', 'unauthenticated', 'permission denied',
+                                      'access denied', 'forbidden', 'not authorized',
+                                      'invalid token', 'certificate verify failed')):
+        return 'authorization/TLS'
+    if any(word in text for word in ('schema mismatch', 'schema error', 'type mismatch',
+                                      'conversion error', 'cannot cast', 'invalid column',
+                                      'column not found', 'binder error', 'parser error',
+                                      'no such column', 'invalid argument', 'does not exist',
+                                      'not supported', 'not implemented')):
+        return 'query/schema/storage error'
+    if 'FlightCancelledError' in kinds:
+        return 'cancelled'
+    if 'FlightUnavailableError' in kinds:
+        return 'unavailable'
+    if 'FlightTimedOutError' in kinds:
+        return 'timeout'
+    if kinds & {'FlightServerError', 'FlightInternalError'}:
+        return 'server error (cause unconfirmed)'
+    return 'other Flight error'
+
+
+def read_options_v2():
+    # Hopsworks Python engine supports an Arrow Flight RPC timeout.
+    # This bounds an RPC, not all SDK metadata operations.
+    return {'arrow_flight_config': {'timeout': 60}}
+
+
+def delta_retry(name, stage, action, *, read_only=False):
+    """Bounded retries; generic Flight failures may be retried ONLY for reads."""
     for attempt in range(len(DELTA_RETRY_DELAYS)+1):
         try:
             return action()
         except Exception as exc:
-            if not delta_transport_error(exc) or attempt == len(DELTA_RETRY_DELAYS):
+            flight = flight_read_kind(exc) if read_only else None
+            retryable = delta_transport_error(exc)
+            if flight is not None:
+                retryable = flight in ('unavailable', 'timeout', 'server error (cause unconfirmed)')
+            if not retryable or attempt == len(DELTA_RETRY_DELAYS):
                 raise
             print(f'[RETRY] {name} V2 {stage}: {safe_error(exc)}; '
                   f'attempt {attempt+2}/{len(DELTA_RETRY_DELAYS)+1}.', flush=True)
@@ -579,9 +641,9 @@ class FeatureStore:
                 with quiet_sdk():
                     fg = self.fs.get_feature_group(name=name, version=self.version)
                     query = fg.filter(fg.get_feature('record_id').isin(ids))
-                    return query.read(dataframe_type='pandas')
+                    return query.read(dataframe_type='pandas', read_options=read_options_v2())
             try:
-                candidate = delta_retry(name, 'filtered readback', fetch_ids)
+                candidate = delta_retry(name, 'filtered readback', fetch_ids, read_only=True)
                 # Never infer missing commits from a partial query result.
                 # A full read is required before retrying missing IDs.
                 if (not candidate.empty and 'record_id' in candidate.columns
@@ -589,7 +651,7 @@ class FeatureStore:
                     actual = candidate
                     filtered = True
             except Exception as exc:
-                if delta_transport_error(exc):
+                if delta_transport_error(exc) or flight_read_kind(exc) in ('authorization/TLS', 'cancelled'):
                     raise
                 # Query API unavailable or unsupported: retain the original
                 # full read path. This fallback does not perform any writes.
@@ -677,8 +739,41 @@ class FeatureStore:
         def fetch():
             with quiet_sdk():
                 fg = self.fs.get_feature_group(name=name,version=self.version)
-                return fg.read(dataframe_type='pandas')
-        return delta_retry(name, 'read', fetch) if self.version == 2 else fetch()
+                opts = {'read_options': read_options_v2()} if self.version == 2 else {}
+                return fg.read(dataframe_type='pandas', **opts)
+        return delta_retry(name, 'read', fetch, read_only=True) if self.version == 2 else fetch()
+
+    def existing_record_ids(self, name, record_ids):
+        """Read only keys for first-capture deduplication, never assume failure is empty.
+
+        For V2 use a projection restricted to the incoming stable IDs. A
+        successful empty result must still have the expected column schema.
+        On an unsupported query API, use the existing full-read path. A
+        persistent server failure must stop ingestion, not cause an overwrite.
+        """
+        ids = set(str(x) for x in record_ids)
+        if not ids:
+            return set()
+        if self.version == 2 and len(ids) <= 500:
+            def fetch_keys():
+                with quiet_sdk():
+                    fg = self.fs.get_feature_group(name=name, version=self.version)
+                    q = fg.select(['record_id']).filter(fg.get_feature('record_id').isin(sorted(ids)))
+                    return q.read(dataframe_type='pandas', read_options=read_options_v2())
+            try:
+                actual = delta_retry(name, 'existing-ID lookup', fetch_keys, read_only=True)
+            except (AttributeError, NotImplementedError, TypeError):
+                print(f'[INFO] {name}: ID projection unsupported; using full read.', flush=True)
+                actual = self.read(name)
+            except Exception as exc:
+                raise StoreError(f'{name} V2 existing-ID lookup: {safe_error(exc)}; no insert attempted.') from None
+        else:
+            actual = self.read(name)
+        if not isinstance(actual, pd.DataFrame) or 'record_id' not in actual.columns:
+            raise StoreError(f'{name}: existing-ID lookup returned an invalid schema; no insert attempted.')
+        if actual['record_id'].isna().any():
+            raise StoreError(f'{name}: existing-ID lookup returned null keys; no insert attempted.')
+        return ids.intersection(actual['record_id'].astype(str))
 
     def verify(self,name,expected):
         return check_readback(name,expected,self.read(name))
