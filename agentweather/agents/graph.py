@@ -31,9 +31,9 @@ def build_graph(*, store, registry, city, lat, lon, timezone_name, rules, clock=
                 update=function(state)
                 state.update(update)
                 state['graph_status']=('degraded' if state.get('drift_status')=='failed' else 'complete') if name=='drift' else 'running'
-                print(f'[CHECKPOINT] {name}: saving verified state...',flush=True)
+                print(f'[CHECKPOINT] {name}: staging state...' if getattr(store,'buffered_checkpoints',False) else f'[CHECKPOINT] {name}: saving verified state...',flush=True)
                 checkpoint(store,state,name,clock)
-                print(f'[AGENT] {name}: checkpoint verified.',flush=True)
+                print(f'[AGENT] {name}: checkpoint staged; cloud verification pending.' if getattr(store,'buffered_checkpoints',False) else f'[AGENT] {name}: checkpoint verified.',flush=True)
                 return {'payload':state}
             except Exception:
                 # A failed run cannot mark earlier predictions as fresh.

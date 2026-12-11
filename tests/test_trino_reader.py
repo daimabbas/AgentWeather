@@ -113,7 +113,11 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(patch_workflow(updated,name),updated)
             yaml.safe_load(updated)
             if name=='hourly.yml':
-                self.assertLess(updated.index('Verify Trino AQI read before new writes'),updated.index(ANCHORS[name]))
+                if 'scripts.run_hourly_fast' in updated:
+                    self.assertIn('AGENTWEATHER_V2_READ_ENGINE:',updated)
+                    self.assertNotIn('Verify Trino AQI read before new writes',updated)
+                else:
+                    self.assertLess(updated.index('Verify Trino AQI read before new writes'),updated.index(ANCHORS[name]))
 
     def test_bad_anchor_does_not_partially_write(self):
         with TemporaryDirectory() as directory:

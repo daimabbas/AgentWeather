@@ -20,6 +20,12 @@ PROBE = """      - name: Verify Trino AQI read before new writes
 
 
 def patch_workflow(text, name):
+    # Fast hourly performs its own secure preflight and uses a cached runtime.
+    # Do not reintroduce the legacy installation/preflight steps.
+    if name == 'hourly.yml' and 'scripts.run_hourly_fast' in text:
+        if ENV not in text:
+            raise ValueError('Fast hourly read engine setting is missing; review manually.')
+        return text
     anchor = ANCHORS[name]
     if text.count(anchor) != 1:
         raise ValueError(f'{name}: expected step is not unique. No automatic edits.')
