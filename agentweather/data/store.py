@@ -575,6 +575,12 @@ class FeatureStore:
     @classmethod
     def connect(cls, *, version=None):
         from agentweather.config import required, setting
+        selected = str(version if version is not None else os.getenv('AGENTWEATHER_STORAGE_VERSION','1')).strip()
+        use_trino = selected == '2' and os.getenv('AGENTWEATHER_V2_READ_ENGINE','flight').strip().lower() == 'trino'
+        cert_dir = None
+        if use_trino:
+            from agentweather.data.hourly_tls import new_cert_directory, configure_trino_environment
+            cert_dir = new_cert_directory()
         with quiet_sdk():
             import hopsworks
             from hsfs.feature import Feature
@@ -586,8 +592,11 @@ class FeatureStore:
                 options['host'] = host
             else:
                 os.environ.pop('HOPSWORKS_HOST',None)
+            if cert_dir: options['cert_folder'] = cert_dir
             project = hopsworks.login(**options)
             fs = project.get_feature_store()
+        if cert_dir:
+            configure_trino_environment(cert_dir)
         return cls(fs,feature_factory=Feature,version=version,project=project)
 
     def _definitions(self,name):

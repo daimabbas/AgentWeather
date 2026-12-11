@@ -59,6 +59,10 @@ class BatchTests(unittest.TestCase):
         r=RunRegistry(reg);self.assertEqual(r.get_models('x')[0].download(),r.get_model('x',1).download());model.download.assert_called_once()
 
 class SQLTests(unittest.TestCase):
+    def setUp(self):
+        self.route=Mock(cafile='/trusted/ca.pem')
+        route_patch=patch('agentweather.data.trino_reader.resolve_verified_route',return_value=self.route)
+        route_patch.start();self.addCleanup(route_patch.stop)
     def test_reuse_and_filtered_drift_sql(self):
         project=Mock();api=project.get_trino_api.return_value;conn=api.connect.return_value;c=conn.cursor.return_value;c.description=[('record_id',)];c.fetchall.return_value=[]
         with patch.dict(os.environ,{'AGENTWEATHER_FAST_HOURLY':'1','AGENTWEATHER_TRINO_CA_FILE':'/trusted/ca.pem'}):
@@ -75,7 +79,7 @@ class SQLTests(unittest.TestCase):
         with patch.dict(os.environ,{'AGENTWEATHER_FAST_HOURLY':'1','AGENTWEATHER_TRINO_CA_FILE':''}):
             reader=TrinoReader(project,'test_featurestore')
             with self.assertRaisesRegex(StoreError,'TLS verify_code'):reader.query('weather_raw',['record_id'])
-            self.assertIs(api.connect.call_args.kwargs['verify'],True)
+            self.assertEqual(api.connect.call_args.kwargs['verify'],'/trusted/ca.pem')
             self.assertIsNone(reader._connection)
     def test_no_ca_no_tls_bypass(self):
         with TemporaryDirectory() as path,patch.dict(os.environ,{'HOPSWORKS_TRINO_CA_PEM':''}):self.assertIsNone(configure_ca(path))

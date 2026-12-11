@@ -8,17 +8,11 @@ PREFIX='agentweather_'
 ACTIVE=PREFIX+'champions'
 
 def connect_registry():
-    from agentweather.config import required,setting
+    # All Trino clients use the same private SDK CA setup, including training
+    # and snapshot publication, rather than only the fast hourly runner.
+    store=FeatureStore.connect()
     with quiet_sdk():
-        import hopsworks
-        host=setting('HOPSWORKS_HOST')
-        opts=dict(project=required('HOPSWORKS_PROJECT'),api_key_value=required('HOPSWORKS_API_KEY'),engine='python',hostname_verification=True)
-        if host:
-            if '://' in host or '/' in host:raise StoreError('HOPSWORKS_HOST must be a hostname only.')
-            opts['host']=host
-        else:os.environ.pop('HOPSWORKS_HOST',None)
-        p=hopsworks.login(**opts)
-        return FeatureStore(p.get_feature_store(),project=p),p.get_model_registry()
+        return store,store._project.get_model_registry()
 
 def versions(registry,name):
     with quiet_sdk():

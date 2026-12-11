@@ -20,6 +20,9 @@ class TrinoTests(unittest.TestCase):
         self.env.start(); self.addCleanup(self.env.stop)
         self.fs=FS(); self.fs.name='daim_agentweather_featurestore'
         self.project=Mock()
+        self.route=Mock(cafile='/test/trusted-ca.pem')
+        route_patch=patch('agentweather.data.trino_reader.resolve_verified_route',return_value=self.route)
+        route_patch.start(); self.addCleanup(route_patch.stop)
         self.store=s.FeatureStore(self.fs,version=2,feature_factory=SimpleNamespace,project=self.project)
         self.conn=self.project.get_trino_api.return_value.connect.return_value
         self.cursor=self.conn.cursor.return_value
@@ -77,6 +80,14 @@ class TrinoTests(unittest.TestCase):
             with self.assertRaises(s.StoreError) as caught:self.store.write('weather_raw',self.frame,normalized=True)
             self.assertNotIn('secret credentials',str(caught.exception))
             insert.assert_called_once();read.assert_not_called()
+
+    def test_read_only_retry_is_bounded(self):
+        self.result(self.frame)
+        self.cursor.execute.side_effect=[TimeoutError('temporary'),None]
+        with patch('agentweather.data.trino_reader.time.sleep'):
+            got=self.store.read('weather_raw')
+        self.assertEqual(len(got),2)
+        self.assertEqual(self.cursor.execute.call_count,2)
 
     def test_empty_read_is_not_verified(self):
         self.result(self.frame.head(0))

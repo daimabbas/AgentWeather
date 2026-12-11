@@ -31,6 +31,8 @@ jobs:
       CITY_TIMEZONE: ${{ vars.CITY_TIMEZONE || 'Asia/Karachi' }}
       HOPSWORKS_PROJECT: ${{ vars.HOPSWORKS_PROJECT || 'daim_agentweather' }}
       HOPSWORKS_HOST: ${{ vars.HOPSWORKS_HOST }}
+      HOPSWORKS_TRINO_TLS_HOSTNAME: ${{ vars.HOPSWORKS_TRINO_TLS_HOSTNAME }}
+      HOPSWORKS_TRINO_CA_PEM: ${{ secrets.HOPSWORKS_TRINO_CA_PEM }}
       AGENTWEATHER_STORAGE_VERSION: ${{ vars.AGENTWEATHER_STORAGE_VERSION || '2' }}
       AGENTWEATHER_V2_READ_ENGINE: ${{ vars.AGENTWEATHER_V2_READ_ENGINE || 'flight' }}
       AGENTWEATHER_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}

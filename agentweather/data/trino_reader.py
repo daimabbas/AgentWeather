@@ -8,6 +8,8 @@ import time
 import os
 import ssl
 
+from agentweather.data.hourly_tls import resolve_verified_route, TrinoTLSConfigurationError
+
 import pandas as pd
 
 
@@ -23,15 +25,70 @@ class TrinoReader:
         identifier(schema)
         self.schema = schema
         self._connection = None
+        self._session = None
+        self._route = None
         self.reuse = os.getenv("AGENTWEATHER_FAST_HOURLY") == "1"
 
     def close(self):
-        if self._connection is not None:
-            from agentweather.data.store import quiet_sdk
-            try:
+        from agentweather.data.store import quiet_sdk
+        try:
+            if self._connection is not None:
                 with quiet_sdk(): self._connection.close()
+        finally:
+            self._connection = None
+            if self._session is not None:
+                self._session.close()
+                self._session = None
+
+    def _open(self):
+        api = self.project.get_trino_api()
+        if self._route is None:
+            self._route = resolve_verified_route(api)
+        session = self._route.session()
+        try:
+            connection = api.connect(catalog='delta', schema=self.schema,
+                source='AgentWeather', verify=self._route.cafile, http_session=session,
+                request_timeout=(10,30) if self.reuse else (10,45),
+                max_attempts=1, timezone='UTC',
+                session_properties={'query_max_run_time':'60s' if self.reuse else '90s'})
+        except Exception:
+            session.close()
+            raise
+        return connection,session
+
+    def _execute(self,sql,params):
+        from agentweather.data.store import quiet_sdk, delta_transport_error, safe_error, exception_chain
+        if self._route is None:
+            with quiet_sdk(): api=self.project.get_trino_api()
+            self._route=resolve_verified_route(api)
+        for attempt in range(2):
+            connection=cursor=session=None
+            try:
+                with quiet_sdk():
+                    connection=self._connection
+                    if connection is None:
+                        connection,session=self._open()
+                        if self.reuse: self._connection,self._session=connection,session
+                    cursor=connection.cursor()
+                    cursor.execute(sql,params) if params else cursor.execute(sql)
+                    return cursor.fetchall(),[c[0] for c in cursor.description]
+            except Exception as exc:
+                # Only a read-only transport failure may be retried once. No
+                # retry of TLS, auth, schema errors or any data mutation.
+                blocked=any(isinstance(e,(TrinoTLSConfigurationError,ssl.SSLError)) for e in exception_chain(exc))
+                retry=attempt==0 and not blocked and delta_transport_error(exc)
+                if self.reuse:
+                    try:self.close()
+                    except Exception:pass
+                if not retry:raise
+                print('[RETRY] Trino read-only transport interruption: '+safe_error(exc)+'; one reconnect.',flush=True)
             finally:
-                self._connection = None
+                with quiet_sdk():
+                    for resource in (cursor,None if self.reuse else connection,None if self.reuse else session):
+                        if resource is not None:
+                            try:resource.close()
+                            except Exception:pass
+            time.sleep(1)
 
     def query(self, name, columns, *, ids=None, latest_context_city=None, scope=None, city=None, now=None):
         from agentweather.data.store import SPECS, StoreError, quiet_sdk, safe_error
@@ -86,22 +143,8 @@ class TrinoReader:
                 else: raise StoreError('Invalid drift read group.')
             else: raise StoreError('Invalid Trino query scope.')
         started = time.monotonic()
-        connection = cursor = None
         try:
-            with quiet_sdk():
-                connection = self._connection
-                if connection is None:
-                    api = self.project.get_trino_api()
-                    verify = os.getenv('AGENTWEATHER_TRINO_CA_FILE') or True
-                    connection = api.connect(catalog='delta', schema=self.schema,
-                        source='AgentWeather', verify=verify, request_timeout=(10, 30) if self.reuse else (10,45),
-                        max_attempts=1, timezone='UTC',
-                        session_properties={'query_max_run_time': '60s' if self.reuse else '90s'})
-                    if self.reuse: self._connection = connection
-                cursor = connection.cursor()
-                cursor.execute(sql, params) if params else cursor.execute(sql)
-                rows = cursor.fetchall()
-                names = [c[0] for c in cursor.description]
+            rows,names=self._execute(sql,params)
             if names != list(columns):
                 raise StoreError('Trino returned unexpected column names/order.')
             result = pd.DataFrame.from_records(rows, columns=names)
@@ -115,7 +158,7 @@ class TrinoReader:
         except Exception as exc:
             # Trino responses may contain SQL, endpoints or generated credentials.
             # Report exception names and recognized symbolic error code only.
-            detail = safe_error(exc)
+            detail = str(exc) if isinstance(exc,TrinoTLSConfigurationError) else safe_error(exc)
             from agentweather.data.store import exception_chain
             for cause in exception_chain(exc):
                 if isinstance(cause, ssl.SSLCertVerificationError):
@@ -128,11 +171,3 @@ class TrinoReader:
             if isinstance(code, str) and re.fullmatch(r'[A-Z][A-Z0-9_]{0,100}', code):
                 detail += ' | ' + code
             raise StoreError(f'{name} V2 Trino read: {detail}') from None
-        finally:
-            with quiet_sdk():
-                for resource in (cursor, None if self.reuse else connection):
-                    if resource is not None:
-                        try:
-                            resource.close()
-                        except Exception:
-                            pass

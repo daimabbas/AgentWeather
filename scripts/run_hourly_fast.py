@@ -11,7 +11,7 @@ from agentweather.config import PROJECT_ROOT, location, required, setting
 from agentweather.data.store import FeatureStore, SPECS, StoreError, quiet_sdk, prepare_raw, prepare_failures, read_csv, safe_error
 from agentweather.data.cleaning import atomic_write
 from agentweather.data.hourly_batch import HourlyBatchStore, RunRegistry
-from agentweather.data.hourly_tls import configure_ca
+from agentweather.data.hourly_tls import configure_trino_environment
 from agentweather.agents.logging import now_utc
 from agentweather.agents.alert import load_rules
 from agentweather.agents.graph import build_graph
@@ -27,13 +27,11 @@ def connect(cert_dir):
         project=hopsworks.login(**opts)
         store=FeatureStore(project.get_feature_store(),project=project)
         registry=project.get_model_registry()
-    bundle=configure_ca(cert_dir)
+    bundle=configure_trino_environment(cert_dir)
     if bundle:
-        os.environ['AGENTWEATHER_TRINO_CA_FILE']=bundle
         print('[TLS] Using verified SDK/operator CA bundle; hostname checks enabled.',flush=True)
     else:
-        os.environ.pop('AGENTWEATHER_TRINO_CA_FILE',None)
-        print('[TLS] Using SDK default certificate verification.',flush=True)
+        print('[TLS] Using standard certificate verification.',flush=True)
     return store,registry
 
 
@@ -93,7 +91,7 @@ def main():
                     saved={name:json.loads(pd.concat(frames,ignore_index=True).to_json(orient='records',date_format='iso')) for name,frames in batch.pending.items() if frames}
                     atomic_write(folder/'pending_logs'/f'{run_id}_fast.json',lambda f:json.dump(saved,f,indent=2))
             except Exception:pass
-            if 'SSL' in msg or 'TLS' in msg:print('[ACTION] Obtain the cluster CA PEM from Hopsworks support if SDK trust fails; set HOPSWORKS_TRINO_CA_PEM repository secret. Never disable TLS verification.',flush=True)
+            if 'SSL' in msg or 'TLS' in msg:print('[ACTION] If no approved identity matched, obtain the exact Trino certificate DNS name from Hopsworks and set HOPSWORKS_TRINO_TLS_HOSTNAME. A CA PEM secret is only needed for an untrusted chain. Never disable TLS verification.',flush=True)
             return 1
         finally:
             if store is not None and store._trino_reader is not None:
