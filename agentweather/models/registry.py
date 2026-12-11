@@ -18,7 +18,7 @@ def connect_registry():
             opts['host']=host
         else:os.environ.pop('HOPSWORKS_HOST',None)
         p=hopsworks.login(**opts)
-        return FeatureStore(p.get_feature_store()),p.get_model_registry()
+        return FeatureStore(p.get_feature_store(),project=p),p.get_model_registry()
 
 def versions(registry,name):
     with quiet_sdk():

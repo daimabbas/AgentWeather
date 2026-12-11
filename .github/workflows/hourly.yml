@@ -25,6 +25,7 @@ jobs:
       HOPSWORKS_PROJECT: ${{ vars.HOPSWORKS_PROJECT || 'daim_agentweather' }}
       HOPSWORKS_HOST: ${{ vars.HOPSWORKS_HOST }}
       AGENTWEATHER_STORAGE_VERSION: ${{ vars.AGENTWEATHER_STORAGE_VERSION || '1' }}
+      AGENTWEATHER_V2_READ_ENGINE: ${{ vars.AGENTWEATHER_V2_READ_ENGINE || 'flight' }}
       OPENWEATHER_API_KEY: ${{ secrets.OPENWEATHER_API_KEY }}
       AQICN_TOKEN: ${{ secrets.AQICN_TOKEN }}
       HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
@@ -48,5 +49,12 @@ jobs:
         if: vars.AGENTWEATHER_STORAGE_VERSION == '2'
         run: python -m pip install --timeout 30 --retries 2 --only-binary=hops-deltalake hops-deltalake
       - run: python -m pip check
+      - name: Install Trino read client
+        if: vars.AGENTWEATHER_STORAGE_VERSION == '2' && vars.AGENTWEATHER_V2_READ_ENGINE == 'trino'
+        run: python -m pip install --timeout 30 --retries 2 'trino>=0.330,<1'
+      - name: Verify Trino AQI read before new writes
+        if: github.event_name == 'workflow_dispatch' && vars.AGENTWEATHER_STORAGE_VERSION == '2' && vars.AGENTWEATHER_V2_READ_ENGINE == 'trino'
+        timeout-minutes: 4
+        run: python -m scripts.probe_trino_read
       - name: Ingest, synchronize and run all agents
         run: python -m scripts.run_hourly

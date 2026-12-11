@@ -152,14 +152,17 @@ def _read_group(store, group, city):
         # fallback for SDKs / query services that cannot project Delta tables.
         from agentweather.data.store import quiet_sdk
         cols = ['city', 'dataset', 'weather_source', 'air_source', *_history_columns()]
-        try:
-            with quiet_sdk():
-                fg = store.fs.get_feature_group(name=group, version=store.version)
-                frame = fg.select(cols).read(dataframe_type='pandas')
-            if not set(cols).issubset(frame.columns):
-                raise ValueError('Projected historical schema incomplete')
-        except Exception:
-            frame = store.read(group)
+        if getattr(store, 'uses_trino', False) is True:
+            frame = store.read_trino(group, cols)
+        else:
+            try:
+                with quiet_sdk():
+                    fg = store.fs.get_feature_group(name=group, version=store.version)
+                    frame = fg.select(cols).read(dataframe_type='pandas')
+                if not set(cols).issubset(frame.columns):
+                    raise ValueError('Projected historical schema incomplete')
+            except Exception:
+                frame = store.read(group)
     else:
         frame = store.read(group)
     if 'city' not in frame:

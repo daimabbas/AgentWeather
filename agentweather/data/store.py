@@ -536,7 +536,7 @@ def check_readback(name, expected, actual):
 
 
 class FeatureStore:
-    def __init__(self, fs, *, feature_factory=None, version=None):
+    def __init__(self, fs, *, feature_factory=None, version=None, project=None):
         self.fs = fs
         self.feature_factory = feature_factory
         # No cutover until the operator explicitly selects V2 after migration.
@@ -544,6 +544,33 @@ class FeatureStore:
         if selected not in ('1', '2'):
             raise StoreError('AGENTWEATHER_STORAGE_VERSION must be 1 or 2.')
         self.version = int(selected)
+        self._project = project
+        self._trino_reader = None
+        mode = os.getenv('AGENTWEATHER_V2_READ_ENGINE', 'flight').strip().lower()
+        if self.version == 2 and mode not in ('flight', 'trino'):
+            raise StoreError('AGENTWEATHER_V2_READ_ENGINE must be flight or trino.')
+        self.uses_trino = self.version == 2 and mode == 'trino'
+
+    def trino_reader(self):
+        if not self.uses_trino:
+            raise StoreError('Trino read engine not selected for Delta V2.')
+        if self._trino_reader is None:
+            from agentweather.data.trino_reader import TrinoReader
+            from agentweather.config import required
+            if self._project is None:
+                raise StoreError('Trino requires the authenticated Hopsworks project.')
+            schema = getattr(self.fs, 'name', None)
+            if not isinstance(schema, str) or not schema:
+                schema = required('HOPSWORKS_PROJECT') + '_featurestore'
+            self._trino_reader = TrinoReader(self._project, schema)
+        return self._trino_reader
+
+    def read_trino(self, name, columns=None, *, ids=None):
+        """Direct, read-only SQL over the same offline Delta table."""
+        if name not in SPECS:
+            raise StoreError('Unknown feature group.')
+        fields = list(SPECS[name].schema) if columns is None else list(columns)
+        return self.trino_reader().query(name, fields, ids=ids)
 
     @classmethod
     def connect(cls, *, version=None):
@@ -561,7 +588,7 @@ class FeatureStore:
                 os.environ.pop('HOPSWORKS_HOST',None)
             project = hopsworks.login(**options)
             fs = project.get_feature_store()
-        return cls(fs,feature_factory=Feature,version=version)
+        return cls(fs,feature_factory=Feature,version=version,project=project)
 
     def _definitions(self,name):
         factory = self.feature_factory
@@ -635,7 +662,13 @@ class FeatureStore:
         # default for training/migration and the fallback on incomplete reads.
         actual = None
         filtered = False
-        if os.getenv('AGENTWEATHER_BOUNDED_WRITES') == '1' and 0 < len(expected) <= 500:
+        if self.uses_trino:
+            # A completed SQL query with an exact primary-key predicate is
+            # authoritative. An exception is never interpreted as missing rows.
+            ids = expected.record_id.astype(str).tolist() if len(expected) <= 500 else None
+            actual = self.read_trino(name, ids=ids)
+            filtered = ids is not None
+        elif os.getenv('AGENTWEATHER_BOUNDED_WRITES') == '1' and 0 < len(expected) <= 500:
             ids = expected.record_id.astype(str).tolist()
             def fetch_ids():
                 with quiet_sdk():
@@ -736,6 +769,8 @@ class FeatureStore:
             time.sleep(min(interval,remaining))
 
     def read(self,name):
+        if self.uses_trino:
+            return self.read_trino(name)
         def fetch():
             with quiet_sdk():
                 fg = self.fs.get_feature_group(name=name,version=self.version)
@@ -754,7 +789,12 @@ class FeatureStore:
         ids = set(str(x) for x in record_ids)
         if not ids:
             return set()
-        if self.version == 2 and len(ids) <= 500:
+        if self.uses_trino:
+            try:
+                actual = self.read_trino(name, ['record_id'], ids=ids if len(ids) <= 500 else None)
+            except Exception as exc:
+                raise StoreError(f'{name} V2 existing-ID lookup: {safe_error(exc)}; no insert attempted.') from None
+        elif self.version == 2 and len(ids) <= 500:
             def fetch_keys():
                 with quiet_sdk():
                     fg = self.fs.get_feature_group(name=name, version=self.version)
