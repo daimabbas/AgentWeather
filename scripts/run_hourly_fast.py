@@ -10,7 +10,8 @@ import pandas as pd
 from agentweather.config import PROJECT_ROOT, location, required, setting
 from agentweather.data.store import FeatureStore, SPECS, StoreError, quiet_sdk, prepare_raw, prepare_failures, read_csv, safe_error
 from agentweather.data.cleaning import atomic_write
-from agentweather.data.hourly_batch import HourlyBatchStore, RunRegistry
+from agentweather.data.hourly_batch import RunRegistry
+from agentweather.data.hourly_parallel import ConcurrentHourlyStore
 from agentweather.data.hourly_tls import configure_trino_environment
 from agentweather.agents.logging import now_utc
 from agentweather.agents.alert import load_rules
@@ -55,7 +56,7 @@ def main():
         try:
             city,lat,lon,tz=location()
             stage='verified Hopsworks login';store,registry=connect(cert_dir)
-            batch=HourlyBatchStore(store,city,now_utc)
+            batch=ConcurrentHourlyStore(store,city,now_utc)
             stage='Trino preflight / latest ledger state'
             previous=batch.load_latest_state(city) or {}
             # Incoming ID lookups also test the actual source tables. Do not
@@ -66,9 +67,10 @@ def main():
             if code:
                 stage='partial ingestion flush';batch.flush()
                 raise StoreError('Ingestion incomplete; no new forecast marked successful.')
-            stage='LangGraph nodes';rules=load_rules(root/'config'/'alert_rules.yaml')
+            stage='LangGraph nodes';compute_start=time.monotonic();rules=load_rules(root/'config'/'alert_rules.yaml')
             graph=build_graph(store=batch,registry=RunRegistry(registry),city=city,lat=lat,lon=lon,timezone_name=tz,rules=rules)
             result=graph.invoke({'payload':{**previous,'city':city,'run_id':run_id,'graph_status':'running'}})['payload']
+            print(f'[TIMING] Graph computation/staging: {time.monotonic()-compute_start:.1f}s (includes drift reads and any required dispatch checkpoint).',flush=True)
             stage='verified final batch flush';batch.flush()
             if result.get('drift_status')=='failed':raise StoreError('Drift Agent failed; graph incomplete.')
             stage='local output';atomic_write(folder/'latest_forecast.csv',lambda f:pd.DataFrame(result['forecast_records']).to_csv(f,index=False))
@@ -88,17 +90,22 @@ def main():
             try:
                 atomic_write(folder/'forecast_status.json',lambda f:json.dump({'run_id':run_id,'forecast_status':'failed','graph_status':'failed','error':msg,'attempted_at':now_utc().isoformat()},f,indent=2))
                 if batch is not None:
-                    saved={name:json.loads(pd.concat(frames,ignore_index=True).to_json(orient='records',date_format='iso')) for name,frames in batch.pending.items() if frames}
+                    saved={}
+                    for name in sorted(set(batch.pending)|set(batch.live)):
+                        pending=batch._combined(name)
+                        if pending is not None and not pending.empty:
+                            saved[name]=json.loads(pending.to_json(orient='records',date_format='iso'))
                     atomic_write(folder/'pending_logs'/f'{run_id}_fast.json',lambda f:json.dump(saved,f,indent=2))
             except Exception:pass
             if 'SSL' in msg or 'TLS' in msg:print('[ACTION] If no approved identity matched, obtain the exact Trino certificate DNS name from Hopsworks and set HOPSWORKS_TRINO_TLS_HOSTNAME. A CA PEM secret is only needed for an untrusted chain. Never disable TLS verification.',flush=True)
             return 1
         finally:
+            if batch is not None: batch.close()
             if store is not None and store._trino_reader is not None:
                 try:store._trino_reader.close()
                 except Exception:pass
 
 if __name__=='__main__':
     if '--cloud-worker' in sys.argv:raise SystemExit(main())
-    from scripts.cloud_watchdog import run_bounded
-    raise SystemExit(run_bounded('scripts.run_hourly_fast',seconds=720))
+    from scripts.hourly_parallel_watchdog import run_bounded_parallel
+    raise SystemExit(run_bounded_parallel('scripts.run_hourly_fast',seconds=1200))

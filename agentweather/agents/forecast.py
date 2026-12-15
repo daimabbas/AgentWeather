@@ -121,8 +121,16 @@ def forecast_node(state,*,store,registry,city,lat,lon,timezone_name,context_prov
         log.decision('champions_loaded','Registered validation-selected model versions loaded.',input_reference=active['run_id'])
         print('[2/4] Fetching recent model input context...',flush=True)
         features,raw=context_provider(city=city,lat=lat,lon=lon,timezone_name=timezone_name,origin=origin,run_id=run_id,clock=clock)
-        context=store_context(store,features,raw,city,origin)
-        log.decision('context_verified',LIMITATION,status=QUALITY,input_reference=iso(origin),output_reference=run_id)
+        deferred=getattr(store,'deferred_writes',False) is True
+        context_refs={}
+        if deferred:
+            expected=normalize('weather_features',features)
+            context=validate_context(expected,city,origin)
+            context_refs=store.stage_context(expected,raw)
+            log.decision('context_staged',LIMITATION+' Input validated locally; cloud verification pending.',status=QUALITY,input_reference=iso(origin),output_reference=run_id)
+        else:
+            context=store_context(store,features,raw,city,origin)
+            log.decision('context_verified',LIMITATION,status=QUALITY,input_reference=iso(origin),output_reference=run_id)
         print('[3/4] Generating predictions...',flush=True)
         cache={};fallbacks=[];rows=[];base=validate_predictions(persistence(context))
         for metric in OUTPUTS:
@@ -151,10 +159,14 @@ def forecast_node(state,*,store,registry,city,lat,lon,timezone_name,context_prov
         for r in rows:r['issued_at']=iso(issued)
         print('[4/4] Saving forecast values and agent decisions...',flush=True)
         result=store.write_forecasts(rows)
-        if result.get('uploaded_rows_verified')!=192:raise StoreError('Forecast ledger readback did not verify 192 records.')
-        log.decision('forecast_saved','192 forecast values verified in Forecast Ledger.',status=QUALITY,input_reference=run_id,output_reference=run_id)
+        if deferred:
+            if result.get('staged_rows')!=192:raise StoreError('Forecast ledger staging incomplete.')
+            log.decision('forecast_staged','192 locally validated values staged; cloud commit/readback pending.',status=QUALITY,input_reference=run_id,output_reference=run_id)
+        else:
+            if result.get('uploaded_rows_verified')!=192:raise StoreError('Forecast ledger readback did not verify 192 records.')
+            log.decision('forecast_saved','192 forecast values verified in Forecast Ledger.',status=QUALITY,input_reference=run_id,output_reference=run_id)
         log.flush()
-        return {'run_id':run_id,'forecast_run_id':run_id,'forecast_status':QUALITY,'forecast_origin':iso(origin),'issued_at':iso(issued),'forecast_rows':len(rows),'forecast_records':rows,'context_run_id':run_id,'source_pair':[WEATHER,AIR],'forecast_limitation':LIMITATION,'fallback_metrics':fallbacks,'champion_run_id':active['run_id']}
+        return {'run_id':run_id,'forecast_run_id':run_id,'forecast_status':QUALITY,'forecast_origin':iso(origin),'issued_at':iso(issued),'forecast_rows':len(rows),'forecast_records':rows,'context_run_id':run_id,'source_pair':[WEATHER,AIR],'forecast_limitation':LIMITATION,'fallback_metrics':fallbacks,'champion_run_id':active['run_id'], **({'context_raw_ids':context_refs,'context_raw_id_scheme':'aw-context-content-v1'} if deferred else {})}
     except Exception as exc:
         # No fabricated future values. Caller does not mark old forecasts current.
         try:
