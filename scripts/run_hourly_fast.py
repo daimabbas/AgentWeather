@@ -108,4 +108,4 @@ def main():
 if __name__=='__main__':
     if '--cloud-worker' in sys.argv:raise SystemExit(main())
     from scripts.hourly_parallel_watchdog import run_bounded_parallel
-    raise SystemExit(run_bounded_parallel('scripts.run_hourly_fast',seconds=1200))
+    raise SystemExit(run_bounded_parallel('scripts.run_hourly_fast'))

@@ -9,7 +9,23 @@ from pathlib import Path
 import json
 
 
-def run_bounded_parallel(module, *, seconds=1200):
+def hourly_deadline(value=None):
+    """Allow a slow provider to finish, without removing the hard safety cap."""
+    try:
+        seconds = int(value if value is not None else os.getenv('AGENTWEATHER_HOURLY_DEADLINE_SECONDS', '1800'))
+    except (ValueError, TypeError):
+        raise ValueError('AGENTWEATHER_HOURLY_DEADLINE_SECONDS must be an integer from 600 to 2400.') from None
+    if not 600 <= seconds <= 2400:
+        raise ValueError('AGENTWEATHER_HOURLY_DEADLINE_SECONDS must be 600 to 2400.')
+    return seconds
+
+
+def run_bounded_parallel(module, *, seconds=None):
+    try:
+        seconds = hourly_deadline() if seconds is None else seconds
+    except ValueError as exc:
+        print('[FAIL] '+str(exc),flush=True)
+        return 1
     if os.name != 'posix':
         print('[FAIL] Parallel Delta writer requires the Linux runner; use GitHub Actions.',flush=True)
         return 1

@@ -90,7 +90,7 @@ class TrinoReader:
                             except Exception:pass
             time.sleep(1)
 
-    def query(self, name, columns, *, ids=None, latest_context_city=None, scope=None, city=None, now=None):
+    def query(self, name, columns, *, ids=None, latest_context_city=None, scope=None, city=None, now=None, station_id=None, start=None, end=None):
         from agentweather.data.store import SPECS, StoreError, quiet_sdk, safe_error
         if name not in SPECS or not columns or len(set(columns)) != len(columns):
             raise StoreError('Invalid Trino table/projection.')
@@ -125,6 +125,23 @@ class TrinoReader:
             if scope == 'latest_state' and name == 'forecast_ledger':
                 sql += ' AND "record_type" = ? ORDER BY "event_time" DESC, "record_id" DESC LIMIT 1'
                 params.append('state')
+            elif scope == 'training_window':
+                from datetime import date, timedelta
+                if type(start) is not date or type(end) is not date or not 0 <= (end-start).days < 366:
+                    raise StoreError('Invalid training archive UTC date range.')
+                lower = start.isoformat() + ' 00:00:00'
+                upper = (end + timedelta(days=1)).isoformat() + ' 00:00:00'
+                if name in ('weather_raw', 'air_quality_raw'):
+                    if not isinstance(station_id, str) or not station_id.startswith('location:'):
+                        raise StoreError('Invalid historical station ID.')
+                    source = 'open_meteo_era5' if name == 'weather_raw' else 'open_meteo_cams_global'
+                    sql += ' AND "source" = ? AND "station_id" = ? AND "observed_at" >= CAST(? AS TIMESTAMP) AND "observed_at" < CAST(? AS TIMESTAMP)'
+                    params += [source, station_id, lower, upper]
+                elif name == 'weather_features':
+                    sql += ' AND "dataset" = ? AND "timestamp_utc" >= CAST(? AS TIMESTAMP) AND "timestamp_utc" < CAST(? AS TIMESTAMP)'
+                    params += ['historical_model_estimates', lower, upper]
+                else:
+                    raise StoreError('Invalid training archive group.')
             elif scope == 'drift':
                 stamp = pd.Timestamp(now).tz_convert('UTC')
                 def cut(days): return (stamp-pd.Timedelta(days=days)).strftime('%Y-%m-%d %H:%M:%S')

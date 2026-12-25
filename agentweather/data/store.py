@@ -722,9 +722,11 @@ class FeatureStore:
                 fg = delta_retry(name, 'metadata', lambda: self.group(name))
             except Exception as exc:
                 raise StoreError(f'{name} V2 metadata: {safe_error(exc)}') from None
+            insert_started = time.monotonic()
             try:
                 with quiet_sdk():
                     fg.insert(remaining, overwrite=False, operation='upsert', wait=True)
+                print(f'[TIMING] {name} V2 SDK insert returned in {time.monotonic()-insert_started:.1f}s.', flush=True)
             except Exception as exc:
                 if not delta_transport_error(exc):
                     raise StoreError(f'{name} V2 insert: {safe_error(exc)}') from None

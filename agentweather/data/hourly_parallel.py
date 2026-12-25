@@ -16,6 +16,19 @@ from agentweather.data.store import (FeatureStore, SPECS, StoreError, normalize,
 
 MODELED_KIND = 'recent_model_estimate_not_observation'
 RAW_GROUPS = ('weather_raw', 'air_quality_raw')
+# Observed Dec 22/23 commit timings (rounded seconds). Long groups first to
+# shorten the independent-write critical path. Ledger remains strictly last.
+# Size alone is not a reliable estimate: one-row reports can cost minutes.
+COMMIT_COST_HINT = {
+    'weather_raw': 425, 'air_quality_raw': 405, 'agent_decision_log': 355,
+    'weather_features': 351, 'drift_log': 291, 'weather_alerts': 232,
+    'agent_call_log': 137, 'weather_reports': 134,
+}
+
+
+def commit_order(frames):
+    return sorted(frames, key=lambda name: (-COMMIT_COST_HINT.get(name, 180), name))
+
 
 
 def raw_content_ids(name, frame):
@@ -109,7 +122,7 @@ class ConcurrentHourlyStore(HourlyBatchStore):
     deferred_writes = True
     def __init__(self, store, city, clock, *, workers=None, executor_factory=None):
         super().__init__(store, city, clock)
-        workers = int(workers if workers is not None else os.getenv('AGENTWEATHER_PARALLEL_WRITES','3'))
+        workers = int(workers if workers is not None else os.getenv('AGENTWEATHER_PARALLEL_WRITES','4'))
         if not 1 <= workers <= 4:
             raise StoreError('AGENTWEATHER_PARALLEL_WRITES must be 1 to 4.')
         self.workers = workers
@@ -174,7 +187,9 @@ class ConcurrentHourlyStore(HourlyBatchStore):
             if self.executor is None: self.executor = self.executor_factory()
             print(f'[FLUSH] {len(frames)} independent groups, up to {self.workers} concurrent writes; ledger commits last.',flush=True)
             started = time.monotonic()
-            futures = {self.executor.submit(commit_worker, name, f):(name,f) for name,f in frames.items()}
+            order = commit_order(frames)
+            print('[FLUSH ORDER] ' + ', '.join(order), flush=True)
+            futures = {self.executor.submit(commit_worker, name, frames[name]):(name,frames[name]) for name in order}
             failures = []
             for future in as_completed(futures):
                 name,frame = futures[future]
@@ -183,6 +198,7 @@ class ConcurrentHourlyStore(HourlyBatchStore):
             if failures:
                 raise StoreError('Batch incomplete; ledger not published. '+'; '.join(failures))
             if ledger is not None:
+                print(f'[LEDGER] All prerequisite groups verified after {time.monotonic()-started:.1f}s; committing {len(ledger)} rows.', flush=True)
                 self._accept('forecast_ledger',ledger,self.executor.submit(commit_worker,'forecast_ledger',ledger).result())
             print(f'[FLUSH PASS] {time.monotonic()-started:.1f}s; {self.total_written} new / {self.total_reused} reused rows verified.',flush=True)
         except Exception:

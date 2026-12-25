@@ -124,7 +124,42 @@ def coverage(path, start, end, city, station_id, source, metrics):
                              for metric, count in counts.items()}}
 
 
-def run_backfill(start, end, raw_dir=RAW_DIR):
+def missing_days(path, start, end, city, station_id, source, metrics):
+    """Missing/invalid required hourly values, grouped by UTC date."""
+    from agentweather.data.cleaning import CORE, safe_number, utc
+    import math
+    import pandas as pd
+    now = pd.Timestamp(utc_now())
+    expected = set(hourly_times(start, end))
+    valid = set()
+    for row in read_rows(path):
+        stamp = row.get('observed_at')
+        if (row.get('city') != city or row.get('station_id') != station_id
+                or row.get('source') != source or stamp not in expected):
+            continue
+        observed, ingested = utc(stamp), utc(row.get('ingested_at'))
+        if pd.isna(observed) or pd.isna(ingested) or ingested < observed or ingested > now:
+            continue
+        if all(math.isfinite(safe_number(row.get(metric), CORE[metric])) for metric in metrics):
+            valid.add(stamp)
+    return {date.fromisoformat(stamp[:10]) for stamp in expected-valid}
+
+
+def day_batches(days, size=7):
+    """Contiguous UTC date ranges, capped at size; never bridge a cached day."""
+    days = sorted(set(days))
+    if not days:
+        return
+    first = last = days[0]
+    for current in days[1:]:
+        if current != last + timedelta(days=1) or (current-first).days >= size:
+            yield first, last
+            first = current
+        last = current
+    yield first, last
+
+
+def run_backfill(start, end, raw_dir=RAW_DIR, *, incremental=False, revision_days=0):
     raw_dir = Path(raw_dir)
     raw_dir.mkdir(parents=True, exist_ok=True)
     city, lat, lon, _ = location()
@@ -133,43 +168,87 @@ def run_backfill(start, end, raw_dir=RAW_DIR):
     sources = (("weather", "weather_history.csv", "open_meteo_era5", fetch_historical_weather),
                ("air", "air_quality_history.csv", "open_meteo_cams_global", fetch_historical_air))
     failures = []
-    print(f"AgentWeather - historical backfill for {city}")
+    print(f"AgentWeather - historical {'incremental refresh' if incremental else 'backfill'} for {city}")
     print(f"Requested UTC dates: {start} through {end} (inclusive)")
     print(f"Expected hours per source: {((end-start).days+1)*24}")
-    for a, b in batches(start, end):
+    if not 0 <= revision_days <= 14:
+        raise ValueError('Revision lookback must be 0 to 14 days.')
+
+    def failed(source, a, b, exc):
+        message = str(exc) if isinstance(exc, (CollectorError, ConfigError)) else type(exc).__name__
+        event = {"run_id": run_id, "city": city, "source": source,
+                 "start_date": str(a), "end_date": str(b), "logged_at": utc_iso(utc_now()),
+                 "error_type": type(exc).__name__, "message": message}
+        failures.append(event)
+        print(f"[FAIL] {source} {a} to {b}: {message}", flush=True)
+        with (raw_dir / "backfill_failures.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(event) + "\n")
+
+    def download(kind, filename, source, fetch, a, b, *, repair=True):
+        path = raw_dir / filename
+        try:
+            rows = fetch(a, b)  # shared collector already retries transient HTTP errors
+            inserted = upsert_csv(path, rows)
+            print(f"[PASS] {source} {a} to {b}: {len(rows)} returned; {inserted} new rows.", flush=True)
+        except Exception as exc:
+            transient = isinstance(exc, CollectorError) and (str(exc).startswith('Network connection') or str(exc).startswith(('HTTP 500.', 'HTTP 502.', 'HTTP 503.', 'HTTP 504.')))
+            if incremental and repair and transient and a < b:
+                mid = a + timedelta(days=(b-a).days//2)
+                print(f'[REPAIR] {source} {a} to {b}: splitting the failed date range once.', flush=True)
+                download(kind, filename, source, fetch, a, mid, repair=False)
+                download(kind, filename, source, fetch, mid+timedelta(days=1), b, repair=False)
+            else:
+                failed(source, a, b, exc)
+            return
+        if incremental:
+            remaining = missing_days(path, a, b, city, station_id, source, REQUIRED[kind])
+            if remaining and repair:
+                for x, y in day_batches(remaining, size=3):
+                    print(f'[REPAIR] {source} {x} to {y}: incomplete response; retrying only missing days.', flush=True)
+                    download(kind, filename, source, fetch, x, y, repair=False)
+            elif remaining:
+                failed(source, a, b, CollectorError('Required hourly records still missing after recovery.'))
+
+    if incremental:
         for kind, filename, source, fetch in sources:
-            try:
-                rows = fetch(a, b)
-                inserted = upsert_csv(raw_dir / filename, rows)
-                print(f"[PASS] {source} {a} to {b}: {len(rows)} returned; {inserted} new rows.", flush=True)
-            except Exception as exc:
-                # Existing common helper returns safe errors; never print raw URLs or keys.
-                message = str(exc) if isinstance(exc, (CollectorError, ConfigError)) else type(exc).__name__
-                event = {"run_id": run_id, "city": city, "source": source,
-                         "start_date": str(a), "end_date": str(b), "logged_at": utc_iso(utc_now()),
-                         "error_type": type(exc).__name__, "message": message}
-                failures.append(event)
-                print(f"[FAIL] {source} {a} to {b}: {message}", flush=True)
-                with (raw_dir / "backfill_failures.jsonl").open("a", encoding="utf-8") as stream:
-                    stream.write(json.dumps(event) + "\n")
+            missing = missing_days(raw_dir / filename, start, end, city, station_id, source, REQUIRED[kind])
+            refresh = {end-timedelta(days=i) for i in range(revision_days) if end-timedelta(days=i) >= start}
+            planned = missing | refresh
+            print(f'[PLAN] {source}: {len(missing)} missing/incomplete days, {len(planned)} days requested incl. revision lookback.', flush=True)
+            consecutive_failures = 0
+            for a,b in day_batches(planned):
+                before = len(failures)
+                download(kind, filename, source, fetch, a,b)
+                # Avoid exhausting CI time/API quotas during a persistent outage.
+                consecutive_failures = consecutive_failures+1 if len(failures)>before else 0
+                if consecutive_failures >= 2:
+                    print(f'[WARN] {source}: repeated failed ranges; remaining dates deferred to the next refresh.', flush=True)
+                    break
+    else:
+        for a,b in batches(start,end):
+            for kind, filename, source, fetch in sources:
+                download(kind,filename,source,fetch,a,b)
     report = {"run_id": run_id, "city": city, "start_date": str(start), "end_date": str(end),
               "created_at": utc_iso(utc_now()), "failed_batches": failures,
               "rain_probability": "not an observed value; train from rain occurrence later",
               "sources": {}}
-    complete = not failures
+    complete = incremental or not failures
     for kind, filename, source, _ in sources:
         result = coverage(raw_dir / filename, start, end, city, station_id, source, REQUIRED[kind])
         report["sources"][kind] = {"file": filename, "source": source, **result}
         print(f"\n{source}: {result['saved_hours']}/{result['expected_hours']} hourly rows")
         for metric, percent in result["coverage_pct"].items():
             print(f"  {metric}: {percent:.2f}% available")
-        if result["missing_hours"] or any(n < result["expected_hours"] for n in result["non_null_hours"].values()):
+        if (result["missing_hours"] or any(n < result["expected_hours"] for n in result["non_null_hours"].values())
+                or (incremental and missing_days(raw_dir / filename, start, end, city, station_id, source, REQUIRED[kind]))):
             complete = False
     report["status"] = "complete" if complete else "incomplete"
     with (raw_dir / "backfill_coverage.json").open("w", encoding="utf-8") as stream:
         json.dump(report, stream, indent=2)
     print(f"\nPrivate output directory: {raw_dir}")
     if complete:
+        if failures:
+            print("[WARN] Optional revision refresh failed; complete previously verified archive retained.", flush=True)
         print("Historical backfill completed; all required historical series have values.")
         return 0
     print("Historical backfill incomplete. Review coverage and failure logs; no missing values were invented.")
